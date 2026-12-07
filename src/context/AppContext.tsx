@@ -14,6 +14,7 @@ import {
 } from '../data/seedData';
 import {
   ActiveTab,
+  AttachmentType,
   AttendanceStatus,
   BcvRateInfo,
   CommissionRecord,
@@ -112,6 +113,16 @@ export interface AppContextValue {
   isGeneralUser: boolean;
   /** True for Admin (org workspace) AND General Users (their own personal workspace) */
   canEditWorkspace: boolean;
+  // Auth Modal Gate (for visitors arriving directly at Store who want to unlock tools or sell/buy)
+  authModalOpen: boolean;
+  authModalMode: 'login' | 'register';
+  authModalPrompt: string | null;
+  openAuthModal: (
+    mode?: 'login' | 'register',
+    prompt?: string | null,
+    redirectTab?: ActiveTab | null
+  ) => void;
+  closeAuthModal: () => void;
   login: (email: string, password: string) => { ok: boolean; error?: string };
   register: (payload: {
     name: string;
@@ -146,7 +157,7 @@ export interface AppContextValue {
   deleteSong: (songId: string) => void;
   addSongAttachment: (
     songId: string,
-    payload: { name: string; type: 'pdf' | 'image' | 'link'; file?: File; url?: string }
+    payload: { name: string; type: AttachmentType; platform?: string; file?: File; url?: string }
   ) => Promise<void>;
   removeSongAttachment: (songId: string, attachmentId: string) => Promise<void>;
   addSongAudioTrack: (
@@ -297,8 +308,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   });
   const [currentUserId, setCurrentUserId] = useState<string | null>(() => {
     const stored = safeGetStorageItem(STORAGE_KEYS.currentUserId);
-    if (stored === 'LOGGED_OUT') return null;
-    return stored || SEED_USERS[0].id;
+    // Fresh visits always land as Guest directly inside Tienda CMUSIC (never auto-logged as Admin)
+    if (!stored || stored === 'LOGGED_OUT') return null;
+    return stored;
   });
 
   // Organization Workspace (Admin + Band Musicians)
@@ -339,19 +351,37 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [bcvLoading, setBcvLoading] = useState(false);
   const [bcvError, setBcvError] = useState<string | null>(null);
 
-  const [activeTab, setActiveTab] = useState<ActiveTab>('dashboard');
+  // Auth Modal Gate for public visitors clicking tools / publish / buy
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [authModalMode, setAuthModalMode] = useState<'login' | 'register'>('register');
+  const [authModalPrompt, setAuthModalPrompt] = useState<string | null>(null);
+  const [pendingTabAfterAuth, setPendingTabAfterAuth] = useState<ActiveTab | null>(null);
+
+  const initialUser = users.find((u) => u.id === currentUserId) ?? null;
+  const isInitialOrgUser = Boolean(
+    initialUser && (initialUser.role === 'director' || initialUser.role === 'musician')
+  );
+
+  // Visitors & General users enter directly into Tienda CMUSIC; Admin/Musician enter Dashboard
+  const [activeTab, setActiveTab] = useState<ActiveTab>(() =>
+    isInitialOrgUser ? 'dashboard' : 'store'
+  );
   const [activeProject, setActiveProject] = useState<'all' | ProjectId>('all');
   const [selectedSongId, setSelectedSongId] = useState<string | null>(null);
-  const [selectedEventId, setSelectedEventId] = useState<string | null>(SEED_EVENTS[0]?.id ?? null);
+  const [selectedEventId, setSelectedEventId] = useState<string | null>(() =>
+    isInitialOrgUser ? (orgEvents[0]?.id ?? null) : null
+  );
   const [publicDonationsMode, setPublicDonationsMode] = useState(false);
 
-  // Audio Study State
+  // Audio Study State (strictly empty for guests & blank general user workspaces)
   const [audioState, setAudioState] = useState<AudioEngineSnapshot>(() =>
     audioStudyEngine.getSnapshot()
   );
-  const [activeAudioSong, setActiveAudioSong] = useState<Song | null>(SEED_SONGS[0]);
-  const [activeAudioTrack, setActiveAudioTrack] = useState<SongAudioTrack | null>(
-    SEED_SONGS[0]?.audioTracks[0] ?? null
+  const [activeAudioSong, setActiveAudioSong] = useState<Song | null>(() =>
+    isInitialOrgUser ? (orgSongs[0] ?? null) : null
+  );
+  const [activeAudioTrack, setActiveAudioTrack] = useState<SongAudioTrack | null>(() =>
+    isInitialOrgUser ? (orgSongs[0]?.audioTracks[0] ?? null) : null
   );
   const [isAudioLoading, setIsAudioLoading] = useState(false);
   const [audioError, setAudioError] = useState<string | null>(null);
@@ -473,15 +503,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const isGeneralUser = currentUser?.role === 'general';
   const canEditWorkspace = Boolean(isDirector || isGeneralUser);
 
-  // Active workspace selectors (Admin/Musician -> Org workspace; General User -> Own blank personal workspace)
+  // Active workspace selectors (Admin/Musician -> Org workspace; Guest/General User -> Own blank workspace)
+  const isOrgUser = Boolean(
+    currentUser && (currentUser.role === 'director' || currentUser.role === 'musician')
+  );
   const personalWorkspace: PersonalWorkspace =
     isGeneralUser && currentUser
       ? (workspaces[currentUser.id] ?? EMPTY_WORKSPACE)
       : EMPTY_WORKSPACE;
 
-  const projects: ProjectMeta[] = isGeneralUser ? personalWorkspace.projects : orgProjects;
-  const songs: Song[] = isGeneralUser ? personalWorkspace.songs : orgSongs;
-  const events: WorshipEvent[] = isGeneralUser ? personalWorkspace.events : orgEvents;
+  const projects: ProjectMeta[] = isOrgUser ? orgProjects : personalWorkspace.projects;
+  const songs: Song[] = isOrgUser ? orgSongs : personalWorkspace.songs;
+  const events: WorshipEvent[] = isOrgUser ? orgEvents : personalWorkspace.events;
 
   const updateCurrentPersonalWorkspace = useCallback(
     (updater: (ws: PersonalWorkspace) => PersonalWorkspace) => {
@@ -536,6 +569,26 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   }, [currentUserId, users, workspaces, orgEvents, orgSongs]);
 
+  const openAuthModal = useCallback(
+    (
+      mode: 'login' | 'register' = 'register',
+      prompt: string | null = null,
+      redirectTab: ActiveTab | null = null
+    ) => {
+      setAuthModalMode(mode);
+      setAuthModalPrompt(prompt);
+      setPendingTabAfterAuth(redirectTab);
+      setAuthModalOpen(true);
+    },
+    []
+  );
+
+  const closeAuthModal = useCallback(() => {
+    setAuthModalOpen(false);
+    setAuthModalPrompt(null);
+    setPendingTabAfterAuth(null);
+  }, []);
+
   // Auth methods
   const login = useCallback(
     (email: string, password: string) => {
@@ -548,10 +601,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return { ok: false, error: 'Contraseña incorrecta. (Usa "demo" para cuentas precargadas).' };
       }
       setCurrentUserId(found.id);
-      setActiveTab('dashboard');
+      const nextTab =
+        pendingTabAfterAuth && !(found.role === 'general' && pendingTabAfterAuth === 'team')
+          ? pendingTabAfterAuth
+          : found.role === 'general'
+            ? 'store'
+            : 'dashboard';
+      setActiveTab(nextTab);
+      setAuthModalOpen(false);
+      setAuthModalPrompt(null);
+      setPendingTabAfterAuth(null);
       return { ok: true };
     },
-    [users]
+    [users, pendingTabAfterAuth]
   );
 
   const register = useCallback(
@@ -601,19 +663,52 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }));
       }
       setCurrentUserId(newUserId);
-      setActiveTab('dashboard');
+      const nextTab =
+        pendingTabAfterAuth && !(payload.role === 'general' && pendingTabAfterAuth === 'team')
+          ? pendingTabAfterAuth
+          : 'dashboard';
+      setActiveTab(nextTab);
+      setAuthModalOpen(false);
+      setAuthModalPrompt(null);
+      setPendingTabAfterAuth(null);
       return { ok: true };
     },
-    [users]
+    [users, pendingTabAfterAuth]
   );
 
   const logout = useCallback(() => {
+    audioStudyEngine.pause();
     setCurrentUserId(null);
+    setActiveTab('store');
+    setSelectedSongId(null);
+    setSelectedEventId(null);
+    setLiveEventId(null);
+    setActiveAudioSong(null);
+    setActiveAudioTrack(null);
+    setAuthModalOpen(false);
+    setAuthModalPrompt(null);
+    setPendingTabAfterAuth(null);
   }, []);
 
-  const switchUser = useCallback((userId: string) => {
-    setCurrentUserId(userId);
-  }, []);
+  const switchUser = useCallback(
+    (userId: string) => {
+      const target = users.find((u) => u.id === userId);
+      setCurrentUserId(userId);
+      if (target) {
+        const nextTab =
+          pendingTabAfterAuth && !(target.role === 'general' && pendingTabAfterAuth === 'team')
+            ? pendingTabAfterAuth
+            : target.role === 'general'
+              ? 'store'
+              : 'dashboard';
+        setActiveTab(nextTab);
+      }
+      setAuthModalOpen(false);
+      setAuthModalPrompt(null);
+      setPendingTabAfterAuth(null);
+    },
+    [users, pendingTabAfterAuth]
+  );
 
   const updateUserProfile = useCallback(
     (
@@ -759,7 +854,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const addSongAttachment = useCallback(
     async (
       songId: string,
-      payload: { name: string; type: 'pdf' | 'image' | 'link'; file?: File; url?: string }
+      payload: { name: string; type: AttachmentType; platform?: string; file?: File; url?: string }
     ) => {
       let storageId: string | undefined;
       if (payload.file) {
@@ -767,9 +862,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         await saveFileBlob(storageId, payload.file);
       }
       const newAtt: SongAttachment = {
-        id: `att-${Date.now()}`,
+        id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
         name: payload.name,
         type: payload.type,
+        platform: payload.platform,
         url: payload.url,
         storageId,
         mimeType: payload.file?.type,
@@ -1420,6 +1516,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     isDirector,
     isGeneralUser,
     canEditWorkspace,
+    authModalOpen,
+    authModalMode,
+    authModalPrompt,
+    openAuthModal,
+    closeAuthModal,
     login,
     register,
     logout,

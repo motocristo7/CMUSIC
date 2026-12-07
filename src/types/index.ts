@@ -102,12 +102,14 @@ export interface User {
   password?: string; // Local simulated auth only; replace with Firebase Auth UID in production
 }
 
-export type AttachmentType = 'pdf' | 'image' | 'link';
+export type AttachmentType = 'pdf' | 'image' | 'link' | 'audio_link';
 
 export interface SongAttachment {
   id: string;
   name: string;
   type: AttachmentType;
+  /** Detected streaming platform label for audio_link (YouTube, Spotify, SoundCloud, etc.) */
+  platform?: string;
   /** External URL, data URL, or blob reference ID in IndexedDB */
   url?: string;
   storageId?: string;

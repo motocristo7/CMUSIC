@@ -1,20 +1,26 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   AlertCircle,
+  Camera,
   CheckCircle2,
   ExternalLink,
+  FileImage,
   FileMusic,
+  FileText,
   Link2,
   Loader2,
   Music4,
   Plus,
   Sparkles,
+  Trash2,
   Wrench,
   X,
+  Youtube,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import {
   AnalyzedSource,
+  AttachmentType,
   ChartSection,
   ProjectId,
   Song,
@@ -22,6 +28,7 @@ import {
   SongTag,
   TimeSignature,
 } from '../types';
+import { detectAudioPlatform } from '../utils/mediaLinks';
 import {
   ALL_MUSICAL_KEYS,
   isSafeHttpUrl,
@@ -34,6 +41,15 @@ import {
   buildStarterChartSections,
 } from '../utils/staffNotation';
 import { StaffChartBuilder } from './StaffChartBuilder';
+
+export interface PendingSongResource {
+  id: string;
+  name: string;
+  type: AttachmentType;
+  platform?: string;
+  file?: File;
+  url?: string;
+}
 
 interface SongEditorModalProps {
   initialSong?: Song | null;
@@ -51,6 +67,7 @@ interface SongEditorModalProps {
     chordPro: string;
     sourceUrl?: string;
     chartSections: ChartSection[];
+    pendingResources?: PendingSongResource[];
   }) => void;
 }
 
@@ -131,6 +148,64 @@ export const SongEditorModal: React.FC<SongEditorModalProps> = ({
     message: string;
   } | null>(null);
   const [sources, setSources] = useState<AnalyzedSource[]>([]);
+
+  // Quick resources to attach immediately (Camera photo, PDF, YouTube/Audio links)
+  const [pendingResources, setPendingResources] = useState<PendingSongResource[]>([]);
+  const [audioLinkTitle, setAudioLinkTitle] = useState('');
+  const [audioLinkUrl, setAudioLinkUrl] = useState('');
+  const cameraInputRef = useRef<HTMLInputElement | null>(null);
+  const pdfInputRef = useRef<HTMLInputElement | null>(null);
+
+  const handlePendingPhoto = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setPendingResources((prev) => [
+      ...prev,
+      {
+        id: `res-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        name: file.name || `Foto ${new Date().toLocaleTimeString('es-VE')}`,
+        type: 'image',
+        file,
+      },
+    ]);
+    e.target.value = '';
+  };
+
+  const handlePendingPdf = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setPendingResources((prev) => [
+      ...prev,
+      {
+        id: `res-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        name: file.name,
+        type: 'pdf',
+        file,
+      },
+    ]);
+    e.target.value = '';
+  };
+
+  const handleAddPendingAudioLink = () => {
+    if (!audioLinkUrl.trim()) return;
+    const candidate = audioLinkUrl.trim().startsWith('http')
+      ? audioLinkUrl.trim()
+      : `https://${audioLinkUrl.trim()}`;
+    if (!isSafeHttpUrl(candidate)) return;
+    const detected = detectAudioPlatform(candidate);
+    setPendingResources((prev) => [
+      ...prev,
+      {
+        id: `res-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        name: audioLinkTitle.trim() || `${detected.platform} — Audio de referencia`,
+        type: 'audio_link',
+        platform: detected.platform,
+        url: candidate,
+      },
+    ]);
+    setAudioLinkTitle('');
+    setAudioLinkUrl('');
+  };
 
   const toggleProject = (id: ProjectId) => {
     setProjects((prev) =>
@@ -289,6 +364,7 @@ export const SongEditorModal: React.FC<SongEditorModalProps> = ({
         chartSections.length > 0
           ? chartSections
           : buildChartSectionsFromChordPro(chordPro, originalKey),
+      pendingResources,
     });
   };
 
@@ -629,11 +705,122 @@ export const SongEditorModal: React.FC<SongEditorModalProps> = ({
                     </button>
                   </div>
                   <textarea
-                    rows={9}
+                    rows={8}
                     value={chordPro}
                     onChange={(e) => setChordPro(e.target.value)}
                     className="w-full rounded-xl border border-zinc-800 bg-[#09090b] p-3.5 font-mono text-xs leading-relaxed text-zinc-100 focus:border-blue-500 focus:outline-none"
                   />
+                </div>
+
+                {/* Direct Media Resources: Camera Photo, PDF, YouTube / Audio Platforms */}
+                <div className="rounded-xl border border-zinc-800/90 bg-[#0d0d10] p-4 space-y-3.5">
+                  <div>
+                    <p className="text-xs font-semibold text-white">
+                      Adjuntar Fotos, PDF y Links de YouTube / Plataformas de Audio
+                    </p>
+                    <p className="mt-0.5 text-[11px] text-zinc-400">
+                      Toma fotos de partituras con la cámara, sube archivos PDF o guarda enlaces de YouTube, Spotify, SoundCloud o Apple Music.
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap gap-2">
+                    <input
+                      ref={cameraInputRef}
+                      type="file"
+                      accept="image/*"
+                      capture="environment"
+                      onChange={handlePendingPhoto}
+                      className="hidden"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => cameraInputRef.current?.click()}
+                      className="flex h-9 items-center gap-1.5 rounded-lg border border-blue-500/40 bg-blue-600/15 px-3 text-xs font-medium text-blue-300 hover:bg-blue-600/25 transition"
+                    >
+                      <Camera className="w-3.5 h-3.5" />
+                      <span>Tomar Foto</span>
+                    </button>
+
+                    <input
+                      ref={pdfInputRef}
+                      type="file"
+                      accept="application/pdf,.pdf"
+                      onChange={handlePendingPdf}
+                      className="hidden"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => pdfInputRef.current?.click()}
+                      className="flex h-9 items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 text-xs font-medium text-amber-300 hover:bg-amber-500/20 transition"
+                    >
+                      <FileText className="w-3.5 h-3.5" />
+                      <span>Subir PDF</span>
+                    </button>
+                  </div>
+
+                  {/* Add YouTube / Audio Platform Link */}
+                  <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                    <input
+                      type="text"
+                      value={audioLinkTitle}
+                      onChange={(e) => setAudioLinkTitle(e.target.value)}
+                      placeholder="Etiqueta (ej. Video oficial / Pista)"
+                      className="sm:col-span-4 h-9 rounded-lg border border-zinc-800 bg-[#09090b] px-3 text-xs text-white placeholder:text-zinc-500 focus:border-blue-500 focus:outline-none"
+                    />
+                    <input
+                      type="url"
+                      value={audioLinkUrl}
+                      onChange={(e) => setAudioLinkUrl(e.target.value)}
+                      placeholder="Link YouTube, Spotify, SoundCloud, Deezer..."
+                      className="sm:col-span-6 h-9 rounded-lg border border-zinc-800 bg-[#09090b] px-3 text-xs text-white placeholder:text-zinc-500 focus:border-blue-500 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleAddPendingAudioLink}
+                      disabled={!audioLinkUrl.trim()}
+                      className="sm:col-span-2 flex h-9 items-center justify-center gap-1 rounded-lg border border-zinc-700 bg-[#18181b] px-2.5 text-xs font-medium text-zinc-200 hover:border-blue-500/60 hover:text-white disabled:opacity-40"
+                    >
+                      <Youtube className="w-3.5 h-3.5 text-red-400" />
+                      <span>Agregar</span>
+                    </button>
+                  </div>
+
+                  {pendingResources.length > 0 && (
+                    <div className="space-y-1.5 pt-1">
+                      {pendingResources.map((res) => (
+                        <div
+                          key={res.id}
+                          className="flex items-center justify-between gap-2 rounded-lg border border-zinc-800 bg-[#18181b] px-3 py-2 text-xs"
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            {res.type === 'pdf' ? (
+                              <FileText className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                            ) : res.type === 'audio_link' ? (
+                              <Youtube className="w-3.5 h-3.5 text-red-400 shrink-0" />
+                            ) : (
+                              <FileImage className="w-3.5 h-3.5 text-blue-400 shrink-0" />
+                            )}
+                            <span className="truncate text-zinc-200">{res.name}</span>
+                            {res.platform && (
+                              <span className="text-[11px] font-mono text-zinc-400 shrink-0">
+                                ({res.platform})
+                              </span>
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPendingResources((prev) => prev.filter((r) => r.id !== res.id))
+                            }
+                            className="text-zinc-500 hover:text-red-400 shrink-0"
+                            aria-label="Quitar recurso"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               </>
             ) : (

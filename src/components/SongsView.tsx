@@ -1,6 +1,8 @@
 import React, { useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  Camera,
+  CheckCircle2,
   Clock,
   Download,
   ExternalLink,
@@ -16,13 +18,16 @@ import {
   Search,
   Trash2,
   Upload,
+  X,
+  Youtube,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { getProjectMeta, Song, SONG_TAGS, SongAudioTrack, SongTag } from '../types';
 import { isSafeHttpUrl, semitonesBetweenKeys, shouldUseFlats, transposeChordPro } from '../utils/chords';
+import { detectAudioPlatform } from '../utils/mediaLinks';
 import { buildChartSectionsFromChordPro } from '../utils/staffNotation';
 import { ChordSheetViewer } from './ChordSheetViewer';
-import { SongEditorModal } from './SongEditorModal';
+import { PendingSongResource, SongEditorModal } from './SongEditorModal';
 import { StaffChartBuilder } from './StaffChartBuilder';
 
 type DetailSection = 'chords' | 'staff' | 'audio' | 'attachments';
@@ -66,12 +71,24 @@ export const SongsView: React.FC = () => {
 
   const [newLinkName, setNewLinkName] = useState('');
   const [newLinkUrl, setNewLinkUrl] = useState('');
+  const [newAudioLinkName, setNewAudioLinkName] = useState('');
+  const [newAudioLinkUrl, setNewAudioLinkUrl] = useState('');
+  const [showQuickAudioLinkBar, setShowQuickAudioLinkBar] = useState(false);
+  const [expandedEmbedId, setExpandedEmbedId] = useState<string | null>(null);
+  const [mediaToast, setMediaToast] = useState<string | null>(null);
   const [uploadingAtt, setUploadingAtt] = useState(false);
   const [downloadingTrackId, setDownloadingTrackId] = useState<string | null>(null);
   const [downloadTrackPct, setDownloadTrackPct] = useState(0);
 
   const audioFileRef = useRef<HTMLInputElement | null>(null);
   const docFileRef = useRef<HTMLInputElement | null>(null);
+  const pdfOnlyRef = useRef<HTMLInputElement | null>(null);
+  const cameraPhotoRef = useRef<HTMLInputElement | null>(null);
+
+  const showMediaFeedback = (msg: string) => {
+    setMediaToast(msg);
+    window.setTimeout(() => setMediaToast(null), 3500);
+  };
 
   const selectedSong = useMemo(
     () => songs.find((s) => s.id === selectedSongId) ?? null,
@@ -123,10 +140,76 @@ export const SongsView: React.FC = () => {
         type: isPdf ? 'pdf' : 'image',
         file,
       });
+      showMediaFeedback(isPdf ? `PDF "${file.name}" agregado al tema.` : `Imagen "${file.name}" agregada al tema.`);
     } finally {
       setUploadingAtt(false);
       e.target.value = '';
     }
+  };
+
+  const handleCameraPhotoCapture = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file || !selectedSong) return;
+    setUploadingAtt(true);
+    try {
+      const timestamp = new Date().toLocaleTimeString('es-VE', {
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+      const photoName =
+        file.name && !file.name.startsWith('image.')
+          ? file.name
+          : `Foto ${selectedSong.title} (${timestamp})`;
+      await addSongAttachment(selectedSong.id, {
+        name: photoName,
+        type: 'image',
+        file,
+      });
+      showMediaFeedback(`Foto guardada en "${selectedSong.title}".`);
+      setDetailTab('attachments');
+    } finally {
+      setUploadingAtt(false);
+      e.target.value = '';
+    }
+  };
+
+  const handlePdfOnlyUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file || !selectedSong) return;
+    setUploadingAtt(true);
+    try {
+      await addSongAttachment(selectedSong.id, {
+        name: file.name,
+        type: 'pdf',
+        file,
+      });
+      showMediaFeedback(`PDF "${file.name}" agregado a "${selectedSong.title}".`);
+      setDetailTab('attachments');
+    } finally {
+      setUploadingAtt(false);
+      e.target.value = '';
+    }
+  };
+
+  const handleAddAudioPlatformLink = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedSong || !newAudioLinkUrl.trim()) return;
+    const candidate = newAudioLinkUrl.trim().startsWith('http')
+      ? newAudioLinkUrl.trim()
+      : `https://${newAudioLinkUrl.trim()}`;
+    if (!isSafeHttpUrl(candidate)) return;
+    const detected = detectAudioPlatform(candidate);
+    await addSongAttachment(selectedSong.id, {
+      name: newAudioLinkName.trim() || `${detected.platform} — ${selectedSong.title}`,
+      type: 'audio_link',
+      platform: detected.platform,
+      url: candidate,
+    });
+    setNewAudioLinkName('');
+    setNewAudioLinkUrl('');
+    setShowQuickAudioLinkBar(false);
+    showMediaFeedback(`Enlace de ${detected.platform} agregado al tema.`);
+    setDetailTab('audio');
   };
 
   const handleAddExternalLink = async (e: React.FormEvent) => {
@@ -136,17 +219,43 @@ export const SongsView: React.FC = () => {
       ? newLinkUrl.trim()
       : `https://${newLinkUrl.trim()}`;
     if (!isSafeHttpUrl(candidate)) return;
+    const detected = detectAudioPlatform(candidate);
+    const isAudioPlatform = detected.kind !== 'other';
     await addSongAttachment(selectedSong.id, {
-      name: newLinkName.trim() || 'Partitura externa',
-      type: 'link',
+      name:
+        newLinkName.trim() ||
+        (isAudioPlatform ? `${detected.platform} — ${selectedSong.title}` : 'Partitura externa'),
+      type: isAudioPlatform ? 'audio_link' : 'link',
+      platform: isAudioPlatform ? detected.platform : undefined,
       url: candidate,
     });
     setNewLinkName('');
     setNewLinkUrl('');
+    showMediaFeedback('Enlace agregado al tema.');
+  };
+
+  const savePendingResourcesForSong = async (
+    songId: string,
+    resources?: PendingSongResource[]
+  ) => {
+    if (!resources || resources.length === 0) return;
+    for (const res of resources) {
+      await addSongAttachment(songId, {
+        name: res.name,
+        type: res.type,
+        platform: res.platform,
+        file: res.file,
+        url: res.url,
+      });
+    }
   };
 
   // Song Detail View
   if (selectedSong) {
+    const audioLinks = selectedSong.attachments.filter((a) => a.type === 'audio_link');
+    const documentAttachments = selectedSong.attachments.filter((a) => a.type !== 'audio_link');
+    const audioTabCount = selectedSong.audioTracks.length + audioLinks.length;
+
     return (
       <div className="space-y-6">
         {/* Top Bar */}
@@ -253,6 +362,113 @@ export const SongsView: React.FC = () => {
           </div>
         </div>
 
+        {/* Quick Song Media Capture Bar: Camera Photo, PDF Upload, YouTube / Audio Links */}
+        {canEditWorkspace && (
+          <div className="rounded-xl border border-zinc-800/90 bg-[#141418] p-3.5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
+              <span className="text-xs font-medium text-zinc-400">
+                Recursos rápidos del tema:
+              </span>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  ref={cameraPhotoRef}
+                  type="file"
+                  accept="image/*"
+                  capture="environment"
+                  onChange={handleCameraPhotoCapture}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  disabled={uploadingAtt}
+                  onClick={() => cameraPhotoRef.current?.click()}
+                  className="flex h-9 items-center gap-1.5 rounded-lg border border-blue-500/40 bg-blue-600/15 px-3 text-xs font-semibold text-blue-300 hover:bg-blue-600/25 transition disabled:opacity-50 whitespace-nowrap"
+                >
+                  <Camera className="w-3.5 h-3.5" />
+                  <span>Tomar Foto</span>
+                </button>
+
+                <input
+                  ref={pdfOnlyRef}
+                  type="file"
+                  accept="application/pdf,.pdf"
+                  onChange={handlePdfOnlyUpload}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  disabled={uploadingAtt}
+                  onClick={() => pdfOnlyRef.current?.click()}
+                  className="flex h-9 items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 text-xs font-semibold text-amber-300 hover:bg-amber-500/20 transition disabled:opacity-50 whitespace-nowrap"
+                >
+                  <FileText className="w-3.5 h-3.5" />
+                  <span>Subir PDF</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setShowQuickAudioLinkBar((v) => !v)}
+                  className={`flex h-9 items-center gap-1.5 rounded-lg border px-3 text-xs font-semibold transition whitespace-nowrap ${
+                    showQuickAudioLinkBar
+                      ? 'border-red-500/60 bg-red-600/20 text-red-200'
+                      : 'border-red-500/35 bg-red-600/10 text-red-300 hover:bg-red-600/20'
+                  }`}
+                >
+                  <Youtube className="w-3.5 h-3.5" />
+                  <span>Link YouTube / Audio</span>
+                </button>
+              </div>
+            </div>
+
+            {showQuickAudioLinkBar && (
+              <form
+                onSubmit={handleAddAudioPlatformLink}
+                className="grid grid-cols-1 sm:grid-cols-12 gap-2 border-t border-zinc-800/80 pt-3"
+              >
+                <input
+                  type="text"
+                  value={newAudioLinkName}
+                  onChange={(e) => setNewAudioLinkName(e.target.value)}
+                  placeholder="Nombre (ej. Video oficial / Pista Spotify)"
+                  className="sm:col-span-4 h-9 rounded-lg border border-zinc-800 bg-[#09090b] px-3 text-xs text-white placeholder:text-zinc-500 focus:border-blue-500 focus:outline-none"
+                />
+                <input
+                  type="url"
+                  required
+                  value={newAudioLinkUrl}
+                  onChange={(e) => setNewAudioLinkUrl(e.target.value)}
+                  placeholder="Pega link de YouTube, Spotify, SoundCloud, Apple Music, Deezer..."
+                  className="sm:col-span-6 h-9 rounded-lg border border-zinc-800 bg-[#09090b] px-3 text-xs text-white placeholder:text-zinc-500 focus:border-blue-500 focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  className="sm:col-span-2 flex h-9 items-center justify-center gap-1.5 rounded-lg bg-blue-600 px-3 text-xs font-semibold text-white hover:bg-blue-500 transition"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Guardar</span>
+                </button>
+              </form>
+            )}
+
+            {mediaToast && (
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-emerald-500/40 bg-emerald-950/35 px-3 py-2 text-xs text-emerald-200">
+                <span className="flex items-center gap-1.5">
+                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  {mediaToast}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setMediaToast(null)}
+                  className="text-emerald-300 hover:text-white"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Section Tabs */}
         <div className="flex items-center gap-1 overflow-x-auto border-b border-zinc-800/80">
           {(
@@ -263,8 +479,8 @@ export const SongsView: React.FC = () => {
                 label: 'Pentagrama / Hoja',
                 count: selectedSong.chartSections?.length ?? null,
               },
-              { id: 'audio', label: 'Audios y Guías', count: selectedSong.audioTracks.length },
-              { id: 'attachments', label: 'Partituras y Charts', count: selectedSong.attachments.length },
+              { id: 'audio', label: 'Audios y Links', count: audioTabCount },
+              { id: 'attachments', label: 'Fotos y PDFs', count: documentAttachments.length },
             ] as const
           ).map((tab) => (
             <button
@@ -453,11 +669,145 @@ export const SongsView: React.FC = () => {
               )}
             </div>
 
+            {/* YouTube & External Audio Platform Links */}
+            <div className="rounded-xl border border-zinc-800/90 bg-[#18181b] overflow-hidden">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800/80 px-5 py-3.5">
+                <div>
+                  <h3 className="text-sm font-semibold text-white">
+                    Enlaces de YouTube y Plataformas de Audio
+                  </h3>
+                  <p className="text-xs text-zinc-400">
+                    YouTube, YouTube Music, Spotify, SoundCloud, Apple Music, Deezer y más.
+                  </p>
+                </div>
+                <span className="font-mono text-xs text-zinc-400">
+                  {audioLinks.length} enlace{audioLinks.length === 1 ? '' : 's'}
+                </span>
+              </div>
+
+              {audioLinks.length === 0 ? (
+                <div className="p-6 text-center text-xs text-zinc-500">
+                  Aún no has agregado links de YouTube o plataformas de audio para este tema.
+                </div>
+              ) : (
+                <div className="divide-y divide-zinc-800/80">
+                  {audioLinks.map((att) => {
+                    const detected = att.url ? detectAudioPlatform(att.url) : null;
+                    const isEmbedOpen = expandedEmbedId === att.id;
+                    return (
+                      <div key={att.id} className="p-4 space-y-3 hover:bg-zinc-900/40 transition">
+                        <div className="flex flex-wrap items-center justify-between gap-3">
+                          <div className="flex items-center gap-3 min-w-0 flex-1">
+                            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-red-500/30 bg-red-500/10 text-red-400">
+                              <Youtube className="w-4 h-4" />
+                            </div>
+                            <div className="min-w-0">
+                              <p className="truncate text-sm font-semibold text-white">{att.name}</p>
+                              <p className="truncate text-xs text-zinc-400">
+                                <span className="text-amber-400 font-medium">
+                                  {att.platform || detected?.platform || 'Audio externo'}
+                                </span>{' '}
+                                · {att.addedAt}
+                              </p>
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-2 shrink-0">
+                            {detected?.embedUrl && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExpandedEmbedId(isEmbedOpen ? null : att.id)
+                                }
+                                className="flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-500 transition"
+                              >
+                                <Play className="w-3.5 h-3.5 translate-x-0.5" />
+                                <span>{isEmbedOpen ? 'Ocultar' : 'Escuchar aquí'}</span>
+                              </button>
+                            )}
+                            {att.url && isSafeHttpUrl(att.url) && (
+                              <a
+                                href={att.url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-[#09090b] px-3 py-1.5 text-xs font-medium text-zinc-200 hover:border-blue-500/60 hover:text-white transition"
+                              >
+                                <ExternalLink className="w-3.5 h-3.5" />
+                                <span>Abrir</span>
+                              </a>
+                            )}
+                            {canEditWorkspace && (
+                              <button
+                                type="button"
+                                onClick={() => removeSongAttachment(selectedSong.id, att.id)}
+                                className="flex h-8 w-8 items-center justify-center rounded-lg text-zinc-500 hover:bg-zinc-800 hover:text-red-400"
+                                title="Quitar enlace"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        {isEmbedOpen && detected?.embedUrl && (
+                          <div className="overflow-hidden rounded-xl border border-zinc-800 bg-black">
+                            <iframe
+                              src={detected.embedUrl}
+                              title={att.name}
+                              className="w-full border-0"
+                              style={{ height: detected.embedHeight ?? 220 }}
+                              allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                              allowFullScreen
+                            />
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {canEditWorkspace && (
+                <form
+                  onSubmit={handleAddAudioPlatformLink}
+                  className="border-t border-zinc-800/80 bg-[#121216] p-4 space-y-3"
+                >
+                  <p className="text-xs font-semibold text-white">
+                    Agregar link de YouTube, Spotify, SoundCloud u otra plataforma de audio
+                  </p>
+                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-12">
+                    <input
+                      type="text"
+                      value={newAudioLinkName}
+                      onChange={(e) => setNewAudioLinkName(e.target.value)}
+                      placeholder="Título (ej. Versión en vivo / Multitrack)"
+                      className="sm:col-span-4 h-10 rounded-lg border border-zinc-800 bg-[#09090b] px-3 text-xs text-white placeholder:text-zinc-500 focus:border-blue-500 focus:outline-none"
+                    />
+                    <input
+                      type="url"
+                      required
+                      value={newAudioLinkUrl}
+                      onChange={(e) => setNewAudioLinkUrl(e.target.value)}
+                      placeholder="https://youtube.com/... o https://open.spotify.com/..."
+                      className="sm:col-span-6 h-10 rounded-lg border border-zinc-800 bg-[#09090b] px-3 text-xs text-white placeholder:text-zinc-500 focus:border-blue-500 focus:outline-none"
+                    />
+                    <button
+                      type="submit"
+                      className="sm:col-span-2 flex h-10 items-center justify-center gap-1.5 rounded-lg bg-blue-600 px-3 text-xs font-semibold text-white hover:bg-blue-500 transition"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>Agregar</span>
+                    </button>
+                  </div>
+                </form>
+              )}
+            </div>
+
             {/* Upload Real Audio File */}
             <div className="rounded-xl border border-zinc-800/90 bg-[#18181b] p-5 space-y-4">
               <div>
                 <h3 className="text-sm font-semibold text-white">
-                  Subir archivo de audio (MP3, WAV, M4A, OGG)
+                  Subir archivo de audio local (MP3, WAV, M4A, OGG)
                 </h3>
                 <p className="mt-0.5 text-xs text-zinc-400">
                   El audio cargado se guarda localmente y se procesa con Pitch Shifter y Time Stretcher independientes en tiempo real.
@@ -509,16 +859,16 @@ export const SongsView: React.FC = () => {
           </div>
         )}
 
-        {/* Tab 3: PDFs, Scanned Charts & External Links */}
+        {/* Tab 3: Photos, PDFs, Scanned Charts & External Links */}
         {detailTab === 'attachments' && (
           <div className="space-y-5">
             <div className="rounded-xl border border-zinc-800/90 bg-[#18181b] divide-y divide-zinc-800/80">
-              {selectedSong.attachments.length === 0 ? (
+              {documentAttachments.length === 0 ? (
                 <div className="p-8 text-center text-sm text-zinc-400">
-                  No hay partituras o archivos adjuntos para esta canción.
+                  No hay fotos, PDFs ni partituras adjuntas todavía. Usa los botones de abajo para tomar una foto o subir un PDF.
                 </div>
               ) : (
-                selectedSong.attachments.map((att) => (
+                documentAttachments.map((att) => (
                   <div
                     key={att.id}
                     className="flex items-center justify-between gap-3 p-4 hover:bg-zinc-900/60 transition"
@@ -530,11 +880,11 @@ export const SongsView: React.FC = () => {
                     >
                       <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-zinc-800 bg-[#09090b] text-blue-400">
                         {att.type === 'pdf' ? (
-                          <FileText className="w-4 h-4" />
+                          <FileText className="w-4 h-4 text-amber-400" />
                         ) : att.type === 'link' ? (
                           <ExternalLink className="w-4 h-4" />
                         ) : (
-                          <FileImage className="w-4 h-4" />
+                          <FileImage className="w-4 h-4 text-blue-400" />
                         )}
                       </div>
                       <div className="min-w-0">
@@ -544,7 +894,7 @@ export const SongsView: React.FC = () => {
                             ? 'Documento PDF'
                             : att.type === 'link'
                               ? 'Enlace externo'
-                              : 'Imagen / Partitura'}{' '}
+                              : 'Foto / Partitura'}{' '}
                           · {att.addedAt}
                         </p>
                       </div>
@@ -576,11 +926,13 @@ export const SongsView: React.FC = () => {
 
             {canEditWorkspace && (
               <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-                {/* Upload PDF or Image */}
+                {/* Camera Photo, PDF, or Gallery Image */}
                 <div className="rounded-xl border border-zinc-800/90 bg-[#18181b] p-5 space-y-3">
-                  <h3 className="text-sm font-semibold text-white">Subir PDF o Imagen escaneada</h3>
+                  <h3 className="text-sm font-semibold text-white">
+                    Tomar Foto o Subir PDF / Imagen
+                  </h3>
                   <p className="text-xs text-zinc-400">
-                    Adjunta partituras de piano, cifrados escaneados (PNG/JPG) o charts en PDF.
+                    Fotografía partituras, apuntes o cifrados directo con tu cámara, o sube un archivo PDF / PNG / JPG.
                   </p>
                   <input
                     ref={docFileRef}
@@ -589,29 +941,51 @@ export const SongsView: React.FC = () => {
                     onChange={handleAttachmentFileUpload}
                     className="hidden"
                   />
-                  <button
-                    type="button"
-                    disabled={uploadingAtt}
-                    onClick={() => docFileRef.current?.click()}
-                    className="flex h-10 items-center gap-2 rounded-lg bg-blue-600 px-4 text-xs font-semibold text-white hover:bg-blue-500 transition disabled:opacity-50"
-                  >
-                    <Upload className="w-3.5 h-3.5" />
-                    <span>{uploadingAtt ? 'Guardando...' : 'Subir PDF o Imagen'}</span>
-                  </button>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      disabled={uploadingAtt}
+                      onClick={() => cameraPhotoRef.current?.click()}
+                      className="flex h-10 items-center gap-2 rounded-lg bg-blue-600 px-4 text-xs font-semibold text-white hover:bg-blue-500 transition disabled:opacity-50"
+                    >
+                      <Camera className="w-3.5 h-3.5" />
+                      <span>Tomar Foto</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={uploadingAtt}
+                      onClick={() => pdfOnlyRef.current?.click()}
+                      className="flex h-10 items-center gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 text-xs font-semibold text-amber-300 hover:bg-amber-500/20 transition disabled:opacity-50"
+                    >
+                      <FileText className="w-3.5 h-3.5" />
+                      <span>Subir PDF</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={uploadingAtt}
+                      onClick={() => docFileRef.current?.click()}
+                      className="flex h-10 items-center gap-2 rounded-lg border border-zinc-700 bg-[#09090b] px-4 text-xs font-medium text-zinc-200 hover:border-zinc-500 hover:text-white transition disabled:opacity-50"
+                    >
+                      <Upload className="w-3.5 h-3.5" />
+                      <span>{uploadingAtt ? 'Guardando...' : 'Desde galería'}</span>
+                    </button>
+                  </div>
                 </div>
 
-                {/* Add External Link */}
+                {/* Add External Link (Chart or Audio Platform) */}
                 <form
                   onSubmit={handleAddExternalLink}
                   className="rounded-xl border border-zinc-800/90 bg-[#18181b] p-5 space-y-3"
                 >
-                  <h3 className="text-sm font-semibold text-white">Adjuntar enlace externo</h3>
+                  <h3 className="text-sm font-semibold text-white">
+                    Adjuntar enlace externo (Partitura, YouTube o Audio)
+                  </h3>
                   <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                     <input
                       type="text"
                       value={newLinkName}
                       onChange={(e) => setNewLinkName(e.target.value)}
-                      placeholder="Título (ej. Tutorial guitarra)"
+                      placeholder="Título (ej. Partitura Drive / YouTube)"
                       className="h-10 rounded-lg border border-zinc-800 bg-[#09090b] px-3 text-xs text-white focus:border-blue-500 focus:outline-none"
                     />
                     <input
@@ -652,9 +1026,11 @@ export const SongsView: React.FC = () => {
                 addedAt: new Date().toISOString().slice(0, 10),
               });
             }}
-            onSave={(data) => {
+            onSave={async (data) => {
+              const { pendingResources, ...songUpdates } = data;
               if (editingSong) {
-                updateSong(editingSong.id, data);
+                updateSong(editingSong.id, songUpdates);
+                await savePendingResourcesForSong(editingSong.id, pendingResources);
               }
               setShowEditor(false);
               setEditingSong(null);
@@ -877,18 +1253,19 @@ export const SongsView: React.FC = () => {
               addedAt: new Date().toISOString().slice(0, 10),
             });
           }}
-          onSave={(data) => {
-            const firstFourChords = data.chartSections
+          onSave={async (data) => {
+            const { pendingResources, ...songPayload } = data;
+            const firstFourChords = songPayload.chartSections
               .flatMap((s) => s.bars.map((b) => b.chords[0]))
               .filter((c) => c && c !== '%' && c !== 'N.C.')
               .slice(0, 4);
 
             const created = addSong({
-              ...data,
+              ...songPayload,
               demoProgression:
                 firstFourChords.length >= 2
                   ? firstFourChords
-                  : [data.originalKey, data.originalKey],
+                  : [songPayload.originalKey, songPayload.originalKey],
               attachments: [],
               audioTracks: [
                 {
@@ -900,6 +1277,7 @@ export const SongsView: React.FC = () => {
                 },
               ],
             });
+            await savePendingResourcesForSong(created.id, pendingResources);
             setShowEditor(false);
             setSelectedSongId(created.id);
           }}

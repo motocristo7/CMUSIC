@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { getFileBlob } from '../utils/fileStorage';
+import { detectAudioPlatform } from '../utils/mediaLinks';
 
 export const AttachmentViewerModal: React.FC = () => {
   const { previewAttachment, closeAttachment } = useApp();
@@ -67,7 +68,10 @@ export const AttachmentViewerModal: React.FC = () => {
   if (!previewAttachment) return null;
 
   const isPdf = previewAttachment.type === 'pdf';
-  const isLink = previewAttachment.type === 'link';
+  const isAudioLink = previewAttachment.type === 'audio_link';
+  const isLink = previewAttachment.type === 'link' || isAudioLink;
+  const detectedAudio =
+    isAudioLink && resolvedUrl ? detectAudioPlatform(resolvedUrl) : null;
 
   return (
     <div
@@ -83,8 +87,14 @@ export const AttachmentViewerModal: React.FC = () => {
             {previewAttachment.name}
           </h3>
           <p className="text-xs text-zinc-400">
-            {isPdf ? 'Documento PDF' : isLink ? 'Enlace externo' : 'Partitura / Imagen'} · Agregado{' '}
-            {previewAttachment.addedAt}
+            {isPdf
+              ? 'Documento PDF'
+              : isAudioLink
+                ? previewAttachment.platform || detectedAudio?.platform || 'Plataforma de Audio'
+                : isLink
+                  ? 'Enlace externo'
+                  : 'Foto / Partitura'}{' '}
+            · Agregado {previewAttachment.addedAt}
           </p>
         </div>
 
@@ -172,19 +182,37 @@ export const AttachmentViewerModal: React.FC = () => {
         )}
 
         {!loading && isLink && resolvedUrl && /^https?:\/\//i.test(resolvedUrl) && (
-          <div className="my-auto max-w-md rounded-xl border border-zinc-800 bg-[#18181b] p-6 text-center">
+          <div className="my-auto w-full max-w-2xl rounded-2xl border border-zinc-800 bg-[#18181b] p-5 sm:p-6 space-y-4 text-center">
+            {detectedAudio?.embedUrl && (
+              <div className="overflow-hidden rounded-xl border border-zinc-800 bg-black">
+                <iframe
+                  src={detectedAudio.embedUrl}
+                  title={previewAttachment.name}
+                  className="w-full border-0"
+                  style={{ height: detectedAudio.kind === 'youtube' ? 360 : 152 }}
+                  allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                  allowFullScreen
+                />
+              </div>
+            )}
             <p className="text-sm text-zinc-300">
-              Este adjunto es un recurso externo de partitura o cifrado.
+              {isAudioLink
+                ? `Enlace de audio en ${previewAttachment.platform || detectedAudio?.platform || 'plataforma externa'}.`
+                : 'Este adjunto es un recurso externo de partitura o cifrado.'}
             </p>
-            <p className="mt-2 truncate font-mono text-xs text-zinc-400">{resolvedUrl}</p>
+            <p className="truncate font-mono text-xs text-zinc-400">{resolvedUrl}</p>
             <a
               href={resolvedUrl}
               target="_blank"
               rel="noopener noreferrer"
-              className="mt-4 inline-flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2.5 text-sm font-medium text-white hover:bg-blue-500"
+              className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2.5 text-sm font-medium text-white hover:bg-blue-500"
             >
               <ExternalLink className="w-4 h-4" />
-              <span>Abrir recurso externo</span>
+              <span>
+                {isAudioLink
+                  ? `Abrir en ${previewAttachment.platform || detectedAudio?.platform || 'plataforma'}`
+                  : 'Abrir recurso externo'}
+              </span>
             </a>
           </div>
         )}

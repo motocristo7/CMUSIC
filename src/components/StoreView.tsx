@@ -6,6 +6,8 @@ import {
   CheckCircle2,
   Clock,
   Lock,
+  LogIn,
+  Music2,
   Phone,
   Plus,
   RefreshCw,
@@ -17,6 +19,7 @@ import {
   Trash2,
   Unlock,
   Upload,
+  UserPlus,
   X,
   XCircle,
 } from 'lucide-react';
@@ -99,6 +102,7 @@ export const StoreView: React.FC = () => {
   const {
     currentUser,
     isDirector,
+    openAuthModal,
     bcvRate,
     bcvLoading,
     bcvError,
@@ -249,7 +253,7 @@ export const StoreView: React.FC = () => {
     setPubCategory('Instrumentos');
     setPubCondition('Usado — Como nuevo');
     setPubPriceUsd('');
-    setPubContact('');
+    setPubContact(currentUser?.phone || currentUser?.email || '');
     setPubDescription('');
     setPubPhotoFile(null);
     if (photoValidation?.previewUrl) {
@@ -392,6 +396,14 @@ export const StoreView: React.FC = () => {
             <button
               type="button"
               onClick={() => {
+                if (!currentUser) {
+                  openAuthModal(
+                    'register',
+                    'Regístrate con tus datos para publicar tus instrumentos o artículos en Tienda CMUSIC.',
+                    'store'
+                  );
+                  return;
+                }
                 resetPublishForm();
                 setShowPublishModal(true);
               }}
@@ -403,6 +415,52 @@ export const StoreView: React.FC = () => {
           )}
         </div>
       </div>
+
+      {/* Guest Banner: Invite visitors to register to unlock blank musical workspace tools */}
+      {!currentUser && (
+        <div className="rounded-2xl border border-blue-500/30 bg-gradient-to-r from-blue-950/40 via-[#18181b] to-[#18181b] p-4 sm:p-5 flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-start gap-3.5 max-w-2xl">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-blue-600/20 border border-blue-500/30 text-blue-400">
+              <Music2 className="w-5 h-5" />
+            </div>
+            <div>
+              <h2 className="text-sm font-semibold text-white">
+                ¿Quieres usar las herramientas musicales de CMUSIC?
+              </h2>
+              <p className="mt-0.5 text-xs text-zinc-400 leading-relaxed">
+                Regístrate gratis con tu nombre, cédula y teléfono para abrir tu espacio propio{' '}
+                <strong className="text-zinc-200">100% en blanco</strong>: crea tus proyectos,
+                repertorios (con fotos, PDF, YouTube y pentagramas), ensayos, eventos y estudio de audio.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() =>
+                openAuthModal(
+                  'register',
+                  'Crea tu cuenta con tus datos para recibir tus herramientas de CMUSIC en blanco (proyectos, repertorios, ensayos y eventos).',
+                  'dashboard'
+                )
+              }
+              className="flex h-10 items-center gap-2 rounded-xl bg-blue-600 px-4 text-xs font-semibold text-white hover:bg-blue-500 transition whitespace-nowrap"
+            >
+              <UserPlus className="w-4 h-4" />
+              <span>Registrarme y usar herramientas</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => openAuthModal('login', null, null)}
+              className="flex h-10 items-center gap-1.5 rounded-xl border border-zinc-700 bg-[#09090b] px-3.5 text-xs font-medium text-zinc-200 hover:border-zinc-500 hover:text-white transition whitespace-nowrap"
+            >
+              <LogIn className="w-3.5 h-3.5" />
+              <span>Iniciar Sesión</span>
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Live Official BCV Exchange Rate Bar */}
       <div className="rounded-2xl border border-zinc-800/90 bg-[#18181b] px-4 py-3.5 sm:px-5">
@@ -576,22 +634,24 @@ export const StoreView: React.FC = () => {
           Catálogo ({availableItems.length})
         </button>
 
-        <button
-          type="button"
-          onClick={() => setSubTab('my_sales')}
-          className={`relative px-4 py-3 text-sm font-medium transition whitespace-nowrap ${
-            subTab === 'my_sales'
-              ? 'text-white after:absolute after:inset-x-0 after:bottom-0 after:h-0.5 after:bg-blue-500'
-              : 'text-zinc-400 hover:text-zinc-200'
-          }`}
-        >
-          Mis Ventas y Comisiones
-          {mySellerState && mySellerState.unpaidCommissions.length > 0 && (
-            <span className="ml-1.5 font-mono text-xs text-amber-400">
-              ({mySellerState.unpaidCommissions.length})
-            </span>
-          )}
-        </button>
+        {currentUser && (
+          <button
+            type="button"
+            onClick={() => setSubTab('my_sales')}
+            className={`relative px-4 py-3 text-sm font-medium transition whitespace-nowrap ${
+              subTab === 'my_sales'
+                ? 'text-white after:absolute after:inset-x-0 after:bottom-0 after:h-0.5 after:bg-blue-500'
+                : 'text-zinc-400 hover:text-zinc-200'
+            }`}
+          >
+            Mis Ventas y Comisiones
+            {mySellerState && mySellerState.unpaidCommissions.length > 0 && (
+              <span className="ml-1.5 font-mono text-xs text-amber-400">
+                ({mySellerState.unpaidCommissions.length})
+              </span>
+            )}
+          </button>
+        )}
 
         {isDirector && (
           <button
@@ -1187,11 +1247,22 @@ export const StoreView: React.FC = () => {
                   ) : (
                     <button
                       type="button"
-                      onClick={() => handleConfirmPurchase(selectedItem)}
+                      onClick={() => {
+                        if (!currentUser) {
+                          setSelectedItem(null);
+                          openAuthModal(
+                            'register',
+                            'Regístrate o inicia sesión para concretar la compra en Tienda CMUSIC.',
+                            'store'
+                          );
+                          return;
+                        }
+                        handleConfirmPurchase(selectedItem);
+                      }}
                       className="flex h-11 flex-1 items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 text-sm font-semibold text-white hover:bg-emerald-500 transition"
                     >
                       <ShoppingCart className="w-4 h-4" />
-                      <span>Concretar compra</span>
+                      <span>{currentUser ? 'Concretar compra' : 'Registrarme para comprar'}</span>
                     </button>
                   )}
                 </div>
