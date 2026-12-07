@@ -729,11 +729,42 @@ export const StoreView: React.FC = () => {
 
           {/* Product Grid */}
           {availableItems.length === 0 ? (
-            <div className="rounded-2xl border border-zinc-800/90 bg-[#18181b] p-10 text-center space-y-2">
-              <ShoppingBag className="mx-auto h-8 w-8 text-zinc-600" />
-              <p className="text-sm text-zinc-400">
-                No hay artículos disponibles con estos filtros.
-              </p>
+            <div className="rounded-2xl border border-zinc-800/90 bg-[#18181b] p-10 text-center space-y-3">
+              <ShoppingBag className="mx-auto h-9 w-9 text-zinc-600" />
+              <div className="space-y-1">
+                <p className="text-sm font-medium text-zinc-200">
+                  {storeItems.filter((i) => i.status === 'available').length === 0
+                    ? 'Aún no hay artículos publicados en Tienda CMUSIC.'
+                    : 'No hay artículos disponibles con estos filtros.'}
+                </p>
+                <p className="text-xs text-zinc-500">
+                  {storeItems.filter((i) => i.status === 'available').length === 0
+                    ? 'Aquí aparecerán únicamente los instrumentos y artículos que publiques tú o los usuarios registrados.'
+                    : 'Prueba cambiando la categoría, condición o término de búsqueda.'}
+                </p>
+              </div>
+              {storeItems.filter((i) => i.status === 'available').length === 0 &&
+                !mySellerState?.isBlocked && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!currentUser) {
+                        openAuthModal(
+                          'register',
+                          'Regístrate o inicia sesión para publicar el primer artículo en Tienda CMUSIC.',
+                          'store'
+                        );
+                        return;
+                      }
+                      resetPublishForm();
+                      setShowPublishModal(true);
+                    }}
+                    className="inline-flex h-10 items-center gap-2 rounded-xl bg-blue-600 px-4 text-xs font-semibold text-white hover:bg-blue-500 transition"
+                  >
+                    <Plus className="w-4 h-4" />
+                    <span>Publicar primer artículo</span>
+                  </button>
+                )}
             </div>
           ) : (
             <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">

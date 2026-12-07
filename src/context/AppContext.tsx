@@ -4,6 +4,8 @@ import { synthesizeDemoTrackBuffer } from '../audio/demoSynth';
 import { metronomeEngine } from '../audio/MetronomeEngine';
 import { downloadBlobAsFile, encodeAudioBufferToMp3Blob } from '../audio/mp3Encoder';
 import {
+  LEGACY_DEMO_COMMISSION_IDS,
+  LEGACY_DEMO_STORE_ITEM_IDS,
   SEED_COMMISSIONS,
   SEED_DONATIONS,
   SEED_EQUIPMENT_NEEDS,
@@ -335,12 +337,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [donations, setDonations] = useState<DonationRecord[]>(() =>
     loadFromStorage(STORAGE_KEYS.donations, SEED_DONATIONS)
   );
-  const [storeItems, setStoreItems] = useState<StoreItem[]>(() =>
-    loadFromStorage(STORAGE_KEYS.storeItems, SEED_STORE_ITEMS)
-  );
-  const [commissions, setCommissions] = useState<CommissionRecord[]>(() =>
-    loadFromStorage(STORAGE_KEYS.commissions, SEED_COMMISSIONS)
-  );
+  const [storeItems, setStoreItems] = useState<StoreItem[]>(() => {
+    const stored = loadFromStorage<StoreItem[]>(STORAGE_KEYS.storeItems, SEED_STORE_ITEMS);
+    return stored.filter((item) => !LEGACY_DEMO_STORE_ITEM_IDS.includes(item.id));
+  });
+  const [commissions, setCommissions] = useState<CommissionRecord[]>(() => {
+    const stored = loadFromStorage<CommissionRecord[]>(
+      STORAGE_KEYS.commissions,
+      SEED_COMMISSIONS
+    );
+    return stored.filter((c) => !LEGACY_DEMO_COMMISSION_IDS.includes(c.id));
+  });
   const [bcvRate, setBcvRate] = useState<BcvRateInfo>(() =>
     loadFromStorage<BcvRateInfo>(STORAGE_KEYS.bcvRate, {
       rate: 936.3518,
