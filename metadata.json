@@ -1,0 +1,6 @@
+{
+  "name": "WorshipFlow — Repertorio Live",
+  "description": "Plataforma integral para grupos musicales de iglesia: repertorio transponible, partituras, estudio de audio con Pitch y Tempo independientes, setlists y Modo En Vivo.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

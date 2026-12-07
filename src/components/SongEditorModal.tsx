@@ -1,0 +1,697 @@
+import React, { useState } from 'react';
+import {
+  AlertCircle,
+  CheckCircle2,
+  ExternalLink,
+  FileMusic,
+  Link2,
+  Loader2,
+  Music4,
+  Plus,
+  Sparkles,
+  Wrench,
+  X,
+} from 'lucide-react';
+import { useApp } from '../context/AppContext';
+import {
+  AnalyzedSource,
+  ChartSection,
+  ProjectId,
+  Song,
+  SONG_TAGS,
+  SongTag,
+  TimeSignature,
+} from '../types';
+import {
+  ALL_MUSICAL_KEYS,
+  isSafeHttpUrl,
+  semitonesBetweenKeys,
+  shouldUseFlats,
+  transposeChordPro,
+} from '../utils/chords';
+import {
+  buildChartSectionsFromChordPro,
+  buildStarterChartSections,
+} from '../utils/staffNotation';
+import { StaffChartBuilder } from './StaffChartBuilder';
+
+interface SongEditorModalProps {
+  initialSong?: Song | null;
+  defaultProject?: ProjectId;
+  onClose: () => void;
+  onOpenFullscreenChart?: (svgDataUrl: string, label: string) => void;
+  onSave: (data: {
+    title: string;
+    artist: string;
+    projects: ProjectId[];
+    originalKey: string;
+    bpm: number;
+    timeSignature: TimeSignature;
+    tags: SongTag[];
+    chordPro: string;
+    sourceUrl?: string;
+    chartSections: ChartSection[];
+  }) => void;
+}
+
+const DEFAULT_CHORDPRO = `[Intro]
+[G]  [D]  [Em7]  [Cadd9]
+
+[Verso 1]
+Es[G]cribe aquí tu letra con [D]acordes entre corchetes
+Los [Em7]acordes se transponen auto[Cadd9]máticamente
+
+[Coro]
+[Cadd9]Canta con [G]fuerza, [D]toda la banda entra aquí
+[Em7]Puente final en [Cadd9]dinámica cre[D]ciente`;
+
+type ModalTab = 'details' | 'staff';
+
+interface AnalyzeApiResponse {
+  ok: boolean;
+  error?: string;
+  result?: {
+    found: boolean;
+    lyricsAvailable?: boolean;
+    reason?: string;
+    title?: string;
+    artist?: string;
+    originalKey?: string;
+    bpm?: number;
+    timeSignature?: TimeSignature;
+    tags?: SongTag[];
+    chordPro?: string;
+    chartSections?: ChartSection[];
+  };
+  sources?: AnalyzedSource[];
+}
+
+export const SongEditorModal: React.FC<SongEditorModalProps> = ({
+  initialSong,
+  defaultProject,
+  onClose,
+  onOpenFullscreenChart,
+  onSave,
+}) => {
+  const { projects: workspaceProjects, addProject } = useApp();
+  const [modalTab, setModalTab] = useState<ModalTab>('details');
+  const [title, setTitle] = useState(initialSong?.title ?? '');
+  const [artist, setArtist] = useState(initialSong?.artist ?? '');
+  const [projects, setProjects] = useState<ProjectId[]>(() => {
+    if (initialSong?.projects) return initialSong.projects;
+    if (defaultProject && workspaceProjects.some((p) => p.id === defaultProject)) {
+      return [defaultProject];
+    }
+    return workspaceProjects[0] ? [workspaceProjects[0].id] : [];
+  });
+  const [quickProjectName, setQuickProjectName] = useState('');
+  const [originalKey, setOriginalKey] = useState(initialSong?.originalKey ?? 'G');
+  const [bpm, setBpm] = useState(initialSong?.bpm ?? 84);
+  const [timeSignature, setTimeSignature] = useState<TimeSignature>(
+    initialSong?.timeSignature ?? '4/4'
+  );
+  const [tags, setTags] = useState<SongTag[]>(initialSong?.tags ?? ['Acústico']);
+  const [chordPro, setChordPro] = useState(initialSong?.chordPro ?? DEFAULT_CHORDPRO);
+  const [sourceUrl, setSourceUrl] = useState(initialSong?.sourceUrl ?? '');
+  const [chartSections, setChartSections] = useState<ChartSection[]>(() => {
+    if (initialSong?.chartSections && initialSong.chartSections.length > 0) {
+      return initialSong.chartSections;
+    }
+    if (initialSong?.chordPro) {
+      return buildChartSectionsFromChordPro(initialSong.chordPro, initialSong.originalKey);
+    }
+    return buildStarterChartSections('G');
+  });
+
+  // Link Analyzer States
+  const [linkInput, setLinkInput] = useState(initialSong?.sourceUrl ?? '');
+  const [analyzing, setAnalyzing] = useState(false);
+  const [analysisNotice, setAnalysisNotice] = useState<{
+    type: 'success' | 'not_found' | 'error';
+    message: string;
+  } | null>(null);
+  const [sources, setSources] = useState<AnalyzedSource[]>([]);
+
+  const toggleProject = (id: ProjectId) => {
+    setProjects((prev) =>
+      prev.includes(id) ? prev.filter((p) => p !== id) : [...prev, id]
+    );
+  };
+
+  const handleQuickAddProject = () => {
+    if (!quickProjectName.trim()) return;
+    const created = addProject({ name: quickProjectName.trim() });
+    setProjects((prev) => [...prev, created.id]);
+    setQuickProjectName('');
+  };
+
+  const toggleTag = (tag: SongTag) => {
+    setTags((prev) => (prev.includes(tag) ? prev.filter((t) => t !== tag) : [...prev, tag]));
+  };
+
+  const handleAnalyzeLink = async () => {
+    const trimmedLink = linkInput.trim();
+    const fallbackQuery = [title.trim(), artist.trim()].filter(Boolean).join(' - ');
+
+    if (!trimmedLink && !fallbackQuery) {
+      setAnalysisNotice({
+        type: 'error',
+        message: 'Pega un enlace de YouTube, Spotify, CifraClub o escribe el título de la canción.',
+      });
+      return;
+    }
+
+    setAnalyzing(true);
+    setAnalysisNotice(null);
+    setSources([]);
+
+    try {
+      const response = await fetch('/api/songs/analyze-link', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          url: trimmedLink || undefined,
+          query: fallbackQuery || undefined,
+        }),
+      });
+
+      const data = (await response.json()) as AnalyzeApiResponse;
+
+      if (!response.ok || !data.ok) {
+        setAnalysisNotice({
+          type: 'error',
+          message:
+            data.error ||
+            'No se pudo analizar el enlace automáticamente. Puedes construir tu hoja preliminar en el editor de pentagrama.',
+        });
+        return;
+      }
+
+      const validSources = (data.sources ?? []).filter((s) => isSafeHttpUrl(s.uri));
+      setSources(validSources);
+
+      const res = data.result;
+      if (!res || !res.found) {
+        if (res?.title && !title) setTitle(res.title);
+        if (res?.artist && !artist) setArtist(res.artist);
+        if (trimmedLink && isSafeHttpUrl(trimmedLink)) setSourceUrl(trimmedLink);
+        setAnalysisNotice({
+          type: 'not_found',
+          message:
+            res?.reason ||
+            'No encontramos un cifrado completo en la red para este enlace. Haz clic abajo para construir la hoja preliminar con compases y pentagrama.',
+        });
+        return;
+      }
+
+      const nextKey =
+        res.originalKey && ALL_MUSICAL_KEYS.includes(res.originalKey)
+          ? res.originalKey
+          : originalKey;
+
+      if (res.title) setTitle(res.title);
+      if (res.artist) setArtist(res.artist);
+      setOriginalKey(nextKey);
+      if (res.bpm) setBpm(res.bpm);
+      if (res.timeSignature) setTimeSignature(res.timeSignature);
+      if (res.tags && res.tags.length > 0) setTags(res.tags);
+      if (trimmedLink && isSafeHttpUrl(trimmedLink)) setSourceUrl(trimmedLink);
+
+      const nextChordPro = res.chordPro?.trim() || chordPro;
+      if (res.chordPro?.trim()) {
+        setChordPro(res.chordPro.trim());
+      }
+
+      if (res.chartSections && res.chartSections.length > 0) {
+        setChartSections(res.chartSections);
+      } else {
+        setChartSections(buildChartSectionsFromChordPro(nextChordPro, nextKey));
+      }
+
+      setAnalysisNotice({
+        type: 'success',
+        message:
+          res.lyricsAvailable === false
+            ? `Detectamos tono (${nextKey}), ${res.bpm ?? bpm} BPM, compás ${res.timeSignature ?? timeSignature} y estructura armónica. La letra completa no estuvo disponible; puedes completarla o afinar el pentagrama.`
+            : `¡Listo! Completamos tono (${nextKey}), ${res.bpm ?? bpm} BPM, compás ${res.timeSignature ?? timeSignature}, letra con acordes y pentagrama preliminar.`,
+      });
+    } catch {
+      setAnalysisNotice({
+        type: 'error',
+        message:
+          'No pudimos conectar con el analizador en este momento. Puedes construir manualmente tu hoja y pentagrama.',
+      });
+    } finally {
+      setAnalyzing(false);
+    }
+  };
+
+  const handleOpenManualBuilder = () => {
+    if (chartSections.length === 0) {
+      setChartSections(buildStarterChartSections(originalKey));
+    }
+    setModalTab('staff');
+  };
+
+  const handleApplyTransposedKey = (newKey: string, transposedSections: ChartSection[]) => {
+    const diff = semitonesBetweenKeys(originalKey, newKey);
+    const preferFlats = shouldUseFlats(newKey);
+    setOriginalKey(newKey);
+    setChartSections(transposedSections);
+    if (diff !== 0) {
+      setChordPro((prev) => transposeChordPro(prev, diff, preferFlats));
+    }
+  };
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!title.trim()) {
+      setModalTab('details');
+      return;
+    }
+    const safeUrl = isSafeHttpUrl(sourceUrl)
+      ? sourceUrl.trim()
+      : isSafeHttpUrl(linkInput)
+        ? linkInput.trim()
+        : undefined;
+
+    onSave({
+      title: title.trim(),
+      artist: artist.trim() || 'Autor desconocido',
+      projects,
+      originalKey,
+      bpm: Math.max(40, Math.min(220, Number(bpm) || 84)),
+      timeSignature,
+      tags: tags.length > 0 ? tags : ['Acústico'],
+      chordPro,
+      sourceUrl: safeUrl,
+      chartSections:
+        chartSections.length > 0
+          ? chartSections
+          : buildChartSectionsFromChordPro(chordPro, originalKey),
+    });
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-3 sm:p-4 backdrop-blur-sm">
+      <div className="flex max-h-[94vh] w-full max-w-5xl flex-col rounded-2xl border border-zinc-800 bg-[#18181b] shadow-2xl overflow-hidden">
+        {/* Header + Tabs */}
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-800 px-5 py-3.5">
+          <div className="flex items-center gap-3">
+            <h2 className="text-base font-semibold text-white">
+              {initialSong ? 'Editar Canción y Pentagrama' : 'Nueva Canción en Repertorio'}
+            </h2>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <div className="flex items-center rounded-xl border border-zinc-800 bg-[#09090b] p-1">
+              <button
+                type="button"
+                onClick={() => setModalTab('details')}
+                className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                  modalTab === 'details'
+                    ? 'bg-zinc-800 text-white'
+                    : 'text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                <FileMusic className="w-3.5 h-3.5" />
+                <span>Datos y Letra</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setModalTab('staff')}
+                className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                  modalTab === 'staff'
+                    ? 'bg-blue-600 text-white'
+                    : 'text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                <Music4 className="w-3.5 h-3.5" />
+                <span>Hoja y Pentagrama ({chartSections.length})</span>
+              </button>
+            </div>
+
+            <button
+              type="button"
+              onClick={onClose}
+              className="flex h-8 w-8 items-center justify-center rounded-lg text-zinc-400 hover:bg-zinc-800 hover:text-white"
+              aria-label="Cerrar"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+
+        <form onSubmit={handleSubmit} className="flex flex-1 flex-col overflow-hidden">
+          <div className="flex-1 overflow-y-auto p-5 space-y-5">
+            {modalTab === 'details' ? (
+              <>
+                {/* Smart Link Import Box */}
+                <div className="rounded-xl border border-blue-500/30 bg-[#0d111a] p-4 space-y-3">
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div>
+                      <p className="flex items-center gap-1.5 text-xs font-semibold text-blue-300">
+                        <Sparkles className="w-3.5 h-3.5 text-amber-400" />
+                        <span>Autocompletar desde enlace de canción</span>
+                      </p>
+                      <p className="mt-0.5 text-xs text-zinc-400">
+                        Pega un enlace de YouTube, Spotify, CifraClub o LaCuerda para detectar tono, BPM, compás, acordes y generar el pentagrama preliminar.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleOpenManualBuilder}
+                      className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-zinc-700 bg-[#09090b] px-2.5 text-[11px] font-medium text-zinc-200 hover:border-amber-500/60 hover:text-amber-300 transition whitespace-nowrap"
+                    >
+                      <Wrench className="w-3.5 h-3.5" />
+                      <span>Construir pentagrama manual</span>
+                    </button>
+                  </div>
+
+                  <div className="flex flex-col gap-2 sm:flex-row">
+                    <div className="relative flex-1">
+                      <Link2 className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-500" />
+                      <input
+                        type="url"
+                        value={linkInput}
+                        onChange={(e) => setLinkInput(e.target.value)}
+                        placeholder="https://www.youtube.com/watch?v=... o https://open.spotify.com/track/..."
+                        className="h-10 w-full rounded-lg border border-zinc-800 bg-[#09090b] pl-9 pr-3 text-xs text-white placeholder:text-zinc-500 focus:border-blue-500 focus:outline-none"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      disabled={analyzing}
+                      onClick={handleAnalyzeLink}
+                      className="flex h-10 items-center justify-center gap-2 rounded-lg bg-blue-600 px-4 text-xs font-semibold text-white hover:bg-blue-500 transition disabled:opacity-60 whitespace-nowrap"
+                    >
+                      {analyzing ? (
+                        <>
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          <span>Analizando canción...</span>
+                        </>
+                      ) : (
+                        <>
+                          <Sparkles className="w-3.5 h-3.5" />
+                          <span>Analizar enlace</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+
+                  {/* Analysis feedback */}
+                  {analysisNotice && (
+                    <div
+                      className={`rounded-lg border px-3.5 py-2.5 text-xs space-y-2 ${
+                        analysisNotice.type === 'success'
+                          ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200'
+                          : analysisNotice.type === 'not_found'
+                            ? 'border-amber-500/40 bg-amber-500/10 text-amber-200'
+                            : 'border-red-500/40 bg-red-500/10 text-red-200'
+                      }`}
+                    >
+                      <div className="flex items-start gap-2">
+                        {analysisNotice.type === 'success' ? (
+                          <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-400" />
+                        ) : (
+                          <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-400" />
+                        )}
+                        <div className="flex-1 space-y-2">
+                          <p>{analysisNotice.message}</p>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={handleOpenManualBuilder}
+                              className="inline-flex items-center gap-1.5 rounded-md bg-zinc-900 border border-zinc-700 px-2.5 py-1 text-[11px] font-semibold text-white hover:border-blue-500"
+                            >
+                              <Music4 className="w-3.5 h-3.5 text-amber-400" />
+                              <span>
+                                {analysisNotice.type === 'success'
+                                  ? 'Abrir y editar pentagrama generado'
+                                  : 'Crear hoja preliminar en el pentagrama'}
+                              </span>
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+
+                      {sources.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-2 border-t border-white/10 pt-2 text-[11px] text-zinc-300">
+                          <span className="text-zinc-400">Fuentes consultadas:</span>
+                          {sources.map((src) => (
+                            <a
+                              key={src.uri}
+                              href={src.uri}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 text-blue-300 hover:text-blue-200 underline underline-offset-2"
+                            >
+                              <span className="max-w-[180px] truncate">{src.title}</span>
+                              <ExternalLink className="w-3 h-3 shrink-0" />
+                            </a>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {/* Metadata Fields */}
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                  <div>
+                    <label className="block text-xs font-medium text-zinc-300 mb-1.5">
+                      Título de la canción
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={title}
+                      onChange={(e) => setTitle(e.target.value)}
+                      placeholder="Ej. Sabor a Mí / Tu Fidelidad"
+                      className="w-full h-10 rounded-lg border border-zinc-800 bg-[#09090b] px-3 text-sm text-white focus:border-blue-500 focus:outline-none"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-zinc-300 mb-1.5">
+                      Autor / Artista
+                    </label>
+                    <input
+                      type="text"
+                      value={artist}
+                      onChange={(e) => setArtist(e.target.value)}
+                      placeholder="Ej. Álvaro Carrillo / Marcos Witt"
+                      className="w-full h-10 rounded-lg border border-zinc-800 bg-[#09090b] px-3 text-sm text-white focus:border-blue-500 focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                {/* Projects Assignment */}
+                <div className="space-y-2">
+                  <span className="block text-xs font-medium text-zinc-300">
+                    Proyectos donde se interpreta (opcional)
+                  </span>
+                  {workspaceProjects.length > 0 ? (
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                      {workspaceProjects.map((proj) => {
+                        const active = projects.includes(proj.id);
+                        return (
+                          <button
+                            key={proj.id}
+                            type="button"
+                            onClick={() => toggleProject(proj.id)}
+                            className={`rounded-xl border px-3 py-2 text-left transition ${
+                              active
+                                ? 'border-blue-500 bg-blue-600/15 text-white'
+                                : 'border-zinc-800 bg-[#09090b] text-zinc-400 hover:text-zinc-200'
+                            }`}
+                          >
+                            <p className="text-xs font-semibold truncate">{proj.shortName}</p>
+                            <p className="text-[11px] text-zinc-400 truncate">{proj.subtitle}</p>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <p className="text-xs text-zinc-500">
+                      Aún no tienes proyectos creados. Puedes guardar esta canción en General o crear un proyecto rápido aquí:
+                    </p>
+                  )}
+
+                  <div className="flex items-center gap-2 pt-1">
+                    <input
+                      type="text"
+                      value={quickProjectName}
+                      onChange={(e) => setQuickProjectName(e.target.value)}
+                      placeholder="Crear proyecto nuevo rápido (ej. Mi Banda)..."
+                      className="h-9 flex-1 rounded-lg border border-zinc-800 bg-[#09090b] px-3 text-xs text-white placeholder:text-zinc-500 focus:border-blue-500 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleQuickAddProject}
+                      disabled={!quickProjectName.trim()}
+                      className="flex h-9 items-center gap-1 rounded-lg border border-zinc-700 bg-[#09090b] px-3 text-xs font-medium text-zinc-200 hover:border-blue-500/60 hover:text-white disabled:opacity-40 whitespace-nowrap"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>Crear</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Musical Metadata: Key, BPM, Time Signature */}
+                <div className="grid grid-cols-3 gap-3">
+                  <div>
+                    <label className="block text-xs font-medium text-zinc-300 mb-1.5">
+                      Tonalidad original
+                    </label>
+                    <select
+                      value={originalKey}
+                      onChange={(e) => setOriginalKey(e.target.value)}
+                      className="w-full h-10 rounded-lg border border-zinc-800 bg-[#09090b] px-3 font-mono text-sm text-white focus:border-blue-500 focus:outline-none"
+                    >
+                      {ALL_MUSICAL_KEYS.map((k) => (
+                        <option key={k} value={k}>
+                          {k}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-zinc-300 mb-1.5">
+                      Tempo (BPM)
+                    </label>
+                    <input
+                      type="number"
+                      min={40}
+                      max={220}
+                      value={bpm}
+                      onChange={(e) => setBpm(Number(e.target.value))}
+                      className="w-full h-10 rounded-lg border border-zinc-800 bg-[#09090b] px-3 font-mono text-sm tabular-nums text-white focus:border-blue-500 focus:outline-none"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-zinc-300 mb-1.5">Compás</label>
+                    <select
+                      value={timeSignature}
+                      onChange={(e) => setTimeSignature(e.target.value as TimeSignature)}
+                      className="w-full h-10 rounded-lg border border-zinc-800 bg-[#09090b] px-3 font-mono text-sm text-white focus:border-blue-500 focus:outline-none"
+                    >
+                      <option value="4/4">4/4</option>
+                      <option value="6/8">6/8</option>
+                      <option value="3/4">3/4</option>
+                      <option value="2/4">2/4</option>
+                    </select>
+                  </div>
+                </div>
+
+                {/* Tags */}
+                <div>
+                  <span className="block text-xs font-medium text-zinc-300 mb-2">Etiquetas</span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {SONG_TAGS.map((tag) => {
+                      const active = tags.includes(tag);
+                      return (
+                        <button
+                          key={tag}
+                          type="button"
+                          onClick={() => toggleTag(tag)}
+                          className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
+                            active
+                              ? 'border-blue-500 bg-blue-600/20 text-blue-300'
+                              : 'border-zinc-800 bg-[#09090b] text-zinc-400 hover:text-zinc-200'
+                          }`}
+                        >
+                          {tag}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* ChordPro Editor */}
+                <div>
+                  <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+                    <label className="text-xs font-medium text-zinc-300">
+                      Letra y Acordes (Formato ChordPro)
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setChartSections(buildChartSectionsFromChordPro(chordPro, originalKey));
+                        setModalTab('staff');
+                      }}
+                      className="inline-flex items-center gap-1 text-xs font-medium text-blue-400 hover:text-blue-300"
+                    >
+                      <Music4 className="w-3.5 h-3.5" />
+                      <span>Generar hoja de pentagrama desde esta letra</span>
+                    </button>
+                  </div>
+                  <textarea
+                    rows={9}
+                    value={chordPro}
+                    onChange={(e) => setChordPro(e.target.value)}
+                    className="w-full rounded-xl border border-zinc-800 bg-[#09090b] p-3.5 font-mono text-xs leading-relaxed text-zinc-100 focus:border-blue-500 focus:outline-none"
+                  />
+                </div>
+              </>
+            ) : (
+              /* Tab 2: Live Interactive Musical Staff Builder */
+              <div className="space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-zinc-800 bg-[#09090b] px-4 py-2.5 text-xs text-zinc-400">
+                  <span>
+                    Edita secciones, compases, repeticiones, casillas y tonalidad directamente sobre el pentagrama.
+                  </span>
+                  <div className="flex items-center gap-3 font-mono text-zinc-300">
+                    <span>{bpm} BPM</span>
+                    <span>·</span>
+                    <span>{timeSignature}</span>
+                  </div>
+                </div>
+
+                <StaffChartBuilder
+                  title={title || 'Nueva Canción'}
+                  artist={artist || 'Arreglo Preliminar'}
+                  originalKey={originalKey}
+                  bpm={bpm}
+                  timeSignature={timeSignature}
+                  chordPro={chordPro}
+                  sections={chartSections}
+                  editable={true}
+                  onChangeSections={setChartSections}
+                  onApplyTransposedKey={handleApplyTransposedKey}
+                  onOpenFullscreen={onOpenFullscreenChart}
+                />
+              </div>
+            )}
+          </div>
+
+          {/* Sticky Footer */}
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-zinc-800 bg-[#141417] px-5 py-3.5">
+            <p className="text-xs text-zinc-400">
+              {!title.trim()
+                ? 'Completa el título en la pestaña "Datos y Letra" para guardar.'
+                : `${title} · Tono ${originalKey} · ${bpm} BPM · ${chartSections.length} secciones en pentagrama`}
+            </p>
+            <div className="flex items-center gap-2.5">
+              <button
+                type="button"
+                onClick={onClose}
+                className="h-10 rounded-lg border border-zinc-800 px-4 text-xs font-medium text-zinc-300 hover:bg-zinc-800"
+              >
+                Cancelar
+              </button>
+              <button
+                type="submit"
+                className="h-10 rounded-lg bg-blue-600 px-5 text-xs font-semibold text-white hover:bg-blue-500"
+              >
+                {initialSong ? 'Guardar cambios' : 'Crear canción'}
+              </button>
+            </div>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+};
