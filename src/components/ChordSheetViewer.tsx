@@ -266,30 +266,54 @@ export const ChordSheetViewer: React.FC<ChordSheetViewerProps> = ({
               );
             }
 
+            if (line.type === 'chords_only') {
+              return (
+                <div
+                  key={lineIdx}
+                  className="flex flex-wrap items-center gap-x-5 gap-y-1.5 pt-1 font-mono font-bold text-amber-400 select-none"
+                  style={{ fontSize: `${lyricFontPx}px` }}
+                >
+                  {line.chords.map((chord, cIdx) => (
+                    <span key={cIdx}>{chord}</span>
+                  ))}
+                </div>
+              );
+            }
+
+            if (!line.hasChords) {
+              return (
+                <div
+                  key={lineIdx}
+                  className="font-mono text-zinc-100 leading-snug whitespace-pre-wrap"
+                  style={{ fontSize: `${lyricFontPx}px` }}
+                >
+                  {line.wordBlocks.map((b) => b.word).join('')}
+                </div>
+              );
+            }
+
             return (
               <div
                 key={lineIdx}
-                className="flex flex-wrap items-end gap-y-2"
+                className="flex flex-wrap items-end gap-y-2.5 pt-0.5"
                 style={{ fontSize: `${lyricFontPx}px` }}
               >
-                {line.segments.map((seg, segIdx) => (
+                {line.wordBlocks.map((block, bIdx) => (
                   <span
-                    key={segIdx}
-                    className="inline-flex flex-col items-start whitespace-pre-wrap"
+                    key={bIdx}
+                    className="inline-flex flex-col items-start"
                   >
-                    {line.hasChords && (
-                      <span
-                        className="font-mono font-bold text-amber-400 leading-none select-none pr-1.5"
-                        style={{
-                          fontSize: `${chordFontPx}px`,
-                          minHeight: `${chordFontPx + 4}px`,
-                        }}
-                      >
-                        {seg.chord ?? '\u00A0'}
-                      </span>
-                    )}
-                    <span className="text-zinc-100 leading-snug tracking-[0.01em]">
-                      {seg.text || (seg.chord ? '\u00A0\u00A0' : '')}
+                    <span
+                      className="font-mono font-bold text-amber-400 leading-tight select-none whitespace-pre pr-1"
+                      style={{
+                        fontSize: `${lyricFontPx}px`,
+                        minHeight: `${chordFontPx + 6}px`,
+                      }}
+                    >
+                      {block.chordLine || '\u00A0'}
+                    </span>
+                    <span className="font-mono text-zinc-100 leading-snug whitespace-pre">
+                      {block.word}
                     </span>
                   </span>
                 ))}

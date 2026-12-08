@@ -31,7 +31,9 @@ import {
 import { detectAudioPlatform } from '../utils/mediaLinks';
 import {
   ALL_MUSICAL_KEYS,
+  chordProToOverLyric,
   isSafeHttpUrl,
+  overLyricToChordPro,
   semitonesBetweenKeys,
   shouldUseFlats,
   transposeChordPro,
@@ -44,6 +46,7 @@ import {
   fetchRealLyricsAndChords,
   isPlaceholderOrEmptyChordPro,
 } from '../utils/lyricsChordsApi';
+import { ChordSheetViewer } from './ChordSheetViewer';
 import { StaffChartBuilder } from './StaffChartBuilder';
 
 export interface PendingSongResource {
@@ -158,10 +161,19 @@ export const SongEditorModal: React.FC<SongEditorModalProps> = ({
   );
   const [tags, setTags] = useState<SongTag[]>(initialSong?.tags ?? ['Acústico']);
   const [chordPro, setChordPro] = useState(initialSong?.chordPro ?? DEFAULT_CHORDPRO);
+  const [sheetEditorText, setSheetEditorText] = useState(() =>
+    chordProToOverLyric(initialSong?.chordPro ?? DEFAULT_CHORDPRO)
+  );
+  const [lyricsViewMode, setLyricsViewMode] = useState<'edit' | 'preview'>('preview');
   const chordProRef = useRef(chordPro);
   chordProRef.current = chordPro;
   const originalKeyRef = useRef(originalKey);
   originalKeyRef.current = originalKey;
+
+  const applyChordProValue = useCallback((nextChordPro: string) => {
+    setChordPro(nextChordPro);
+    setSheetEditorText(chordProToOverLyric(nextChordPro));
+  }, []);
   const [sourceUrl, setSourceUrl] = useState(initialSong?.sourceUrl ?? '');
   const [chartSections, setChartSections] = useState<ChartSection[]>(() => {
     if (initialSong?.chartSections && initialSong.chartSections.length > 0) {
@@ -323,7 +335,7 @@ export const SongEditorModal: React.FC<SongEditorModalProps> = ({
             chordProRef.current.trim() === lastAutoChordProRef.current;
 
           if (stillAllowed) {
-            setChordPro(nextChordPro);
+            applyChordProValue(nextChordPro);
             lastAutoChordProRef.current = nextChordPro;
 
             let resolvedKey = originalKeyRef.current;
@@ -381,7 +393,7 @@ export const SongEditorModal: React.FC<SongEditorModalProps> = ({
         }
       }
     },
-    []
+    [applyChordProValue]
   );
 
   const runTitleLookup = useCallback(
@@ -619,7 +631,7 @@ export const SongEditorModal: React.FC<SongEditorModalProps> = ({
 
       const nextChordPro = res.chordPro?.trim() || chordPro;
       if (res.chordPro?.trim()) {
-        setChordPro(res.chordPro.trim());
+        applyChordProValue(res.chordPro.trim());
       }
 
       if (res.chartSections && res.chartSections.length > 0) {
@@ -659,7 +671,8 @@ export const SongEditorModal: React.FC<SongEditorModalProps> = ({
     setOriginalKey(newKey);
     setChartSections(transposedSections);
     if (diff !== 0) {
-      setChordPro((prev) => transposeChordPro(prev, diff, preferFlats));
+      const next = transposeChordPro(chordProRef.current, diff, preferFlats);
+      applyChordProValue(next);
     }
   };
 
@@ -1093,12 +1106,39 @@ export const SongEditorModal: React.FC<SongEditorModalProps> = ({
                   </div>
                 </div>
 
-                {/* ChordPro Editor */}
-                <div className="space-y-2">
+                {/* Lyrics & Chords Editor (Chords strictly above lyrics + live visual preview) */}
+                <div className="space-y-2.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <label className="text-xs font-medium text-zinc-300">
-                      Letra y Acordes (Formato ChordPro)
-                    </label>
+                    <div className="flex items-center gap-2.5">
+                      <label className="text-xs font-medium text-zinc-300">
+                        Letra y Acordes (encima de la letra)
+                      </label>
+                      <div className="flex items-center rounded-lg border border-zinc-800 bg-[#09090b] p-0.5">
+                        <button
+                          type="button"
+                          onClick={() => setLyricsViewMode('preview')}
+                          className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition ${
+                            lyricsViewMode === 'preview'
+                              ? 'bg-zinc-800 text-white'
+                              : 'text-zinc-400 hover:text-zinc-200'
+                          }`}
+                        >
+                          Vista musical
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setLyricsViewMode('edit')}
+                          className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition ${
+                            lyricsViewMode === 'edit'
+                              ? 'bg-zinc-800 text-white'
+                              : 'text-zinc-400 hover:text-zinc-200'
+                          }`}
+                        >
+                          Editar texto
+                        </button>
+                      </div>
+                    </div>
+
                     <div className="flex flex-wrap items-center gap-3">
                       <button
                         type="button"
@@ -1174,12 +1214,25 @@ export const SongEditorModal: React.FC<SongEditorModalProps> = ({
                     </div>
                   )}
 
-                  <textarea
-                    rows={10}
-                    value={chordPro}
-                    onChange={(e) => setChordPro(e.target.value)}
-                    className="w-full rounded-xl border border-zinc-800 bg-[#09090b] p-3.5 font-mono text-xs leading-relaxed text-zinc-100 focus:border-blue-500 focus:outline-none"
-                  />
+                  {lyricsViewMode === 'preview' ? (
+                    <ChordSheetViewer
+                      chordPro={chordPro}
+                      originalKey={originalKey}
+                    />
+                  ) : (
+                    <textarea
+                      rows={12}
+                      value={sheetEditorText}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        setSheetEditorText(raw);
+                        setChordPro(overLyricToChordPro(raw));
+                      }}
+                      spellCheck={false}
+                      placeholder={`[Verso 1]\nG              D\nEscribe la letra con los acordes en la línea superior`}
+                      className="w-full rounded-xl border border-zinc-800 bg-[#09090b] p-3.5 font-mono text-xs leading-relaxed text-zinc-100 whitespace-pre focus:border-blue-500 focus:outline-none"
+                    />
+                  )}
                 </div>
 
                 {/* Direct Media Resources: Camera Photo, PDF, YouTube / Audio Platforms */}
