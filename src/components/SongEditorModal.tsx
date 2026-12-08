@@ -400,25 +400,33 @@ export const SongEditorModal: React.FC<SongEditorModalProps> = ({
         let foundArtist = '';
         let foundGenre = '';
         let foundTags: SongTag[] = [];
+        let backendHandled = false;
 
-        const res = await fetch('/api/songs/lookup-title', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ title: cleanTitle }),
-          signal: controller.signal,
-        });
-
-        if (res.ok) {
-          const data = (await res.json()) as {
-            ok?: boolean;
-            result?: { found?: boolean; artist?: string; genre?: string; tags?: SongTag[] };
-          };
-          if (data.ok && data.result?.found) {
-            foundArtist = data.result.artist?.trim() ?? '';
-            foundGenre = data.result.genre?.trim() ?? '';
-            foundTags = Array.isArray(data.result.tags) ? data.result.tags : [];
+        try {
+          const res = await fetch('/api/songs/lookup-title', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ title: cleanTitle }),
+            signal: controller.signal,
+          });
+          const ct = res.headers.get('content-type') || '';
+          if (res.ok && ct.includes('application/json')) {
+            const data = (await res.json()) as {
+              ok?: boolean;
+              result?: { found?: boolean; artist?: string; genre?: string; tags?: SongTag[] };
+            };
+            backendHandled = true;
+            if (data.ok && data.result?.found) {
+              foundArtist = data.result.artist?.trim() ?? '';
+              foundGenre = data.result.genre?.trim() ?? '';
+              foundTags = Array.isArray(data.result.tags) ? data.result.tags : [];
+            }
           }
-        } else if (res.status === 404 || res.status === 503 || res.status === 502) {
+        } catch (err) {
+          if (err instanceof DOMException && err.name === 'AbortError') throw err;
+        }
+
+        if (!backendHandled) {
           // Real public music catalog fallback (works even on static deployments without Express)
           const itunesRes = await fetch(
             `https://itunes.apple.com/search?term=${encodeURIComponent(cleanTitle)}&entity=song&limit=3`,
@@ -538,9 +546,28 @@ export const SongEditorModal: React.FC<SongEditorModalProps> = ({
         }),
       });
 
+      const contentType = response.headers.get('content-type') || '';
+      if (!response.ok || !contentType.includes('application/json')) {
+        // Fallback: if we have a title, fetch real lyrics/chords directly
+        if (title.trim().length >= 2) {
+          await runLyricsChordsLookup(title, artist || undefined, true);
+          setAnalysisNotice({
+            type: 'success',
+            message: 'Consultamos la letra y acordes reales usando el título de la canción.',
+          });
+          return;
+        }
+        setAnalysisNotice({
+          type: 'error',
+          message:
+            'No se pudo analizar ese enlace directamente. Escribe el título de la canción abajo y se buscará la letra y los acordes automáticamente.',
+        });
+        return;
+      }
+
       const data = (await response.json()) as AnalyzeApiResponse;
 
-      if (!response.ok || !data.ok) {
+      if (!data.ok) {
         setAnalysisNotice({
           type: 'error',
           message:
@@ -907,17 +934,28 @@ export const SongEditorModal: React.FC<SongEditorModalProps> = ({
                     </div>
                   </div>
 
-                  {lookingUpTitle && (
+                  {(lookingUpTitle || fetchingChords) && (
                     <p className="flex items-center gap-1.5 text-[11px] text-blue-300">
                       <Loader2 className="w-3 h-3 animate-spin" />
-                      <span>Identificando autor y género para &ldquo;{title.trim()}&rdquo;...</span>
+                      <span>
+                        {lookingUpTitle
+                          ? `Identificando autor, género y letra para "${title.trim()}"...`
+                          : `Buscando letra oficial y acordes reales para "${title.trim()}"...`}
+                      </span>
                     </p>
                   )}
 
-                  {!lookingUpTitle && autoFillBadge && (
+                  {!lookingUpTitle && !fetchingChords && (autoFillBadge || chordsNotice?.type === 'success') && (
                     <p className="flex items-center gap-1.5 text-[11px] text-emerald-400">
                       <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                      <span>{autoFillBadge}</span>
+                      <span>
+                        {[
+                          autoFillBadge,
+                          chordsNotice?.type === 'success' ? chordsNotice.message : null,
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')}
+                      </span>
                     </p>
                   )}
                 </div>

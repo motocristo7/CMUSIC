@@ -5,8 +5,11 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import {
+  cleanSongTitleForSearch,
+  extractTrackMetaFromLink,
   FetchedLyricsChordsResult,
   fetchChordsFromLaCuerda,
+  fetchLaCuerdaDirectUrl,
   fetchRealLyricsFromLrclib,
 } from './src/server/lyricsChordsFetcher.ts';
 
@@ -717,11 +720,130 @@ Reglas estrictas:
       validatedUrl = check.url;
     }
 
+    // Fast reliable path (works even without Gemini): LaCuerda direct URL, YouTube/Spotify/SoundCloud oEmbed, iTunes, LaCuerda search & LRCLIB
+    try {
+      let resolvedTitle = '';
+      let resolvedArtist = '';
+      let resolvedGenre = '';
+      let resolvedTags: string[] = [];
+      let lyricsRes: FetchedLyricsChordsResult | null = null;
+      const detectedSources: { title: string; uri: string }[] = [];
+
+      if (validatedUrl && validatedUrl.toLowerCase().includes('lacuerda.net')) {
+        lyricsRes = await fetchLaCuerdaDirectUrl(validatedUrl);
+        if (lyricsRes) {
+          resolvedTitle = lyricsRes.title ?? '';
+          resolvedArtist = lyricsRes.artist ?? '';
+          detectedSources.push({ title: 'LaCuerda.net', uri: validatedUrl });
+        }
+      }
+
+      if (!lyricsRes && validatedUrl) {
+        const oembed = await extractTrackMetaFromLink(validatedUrl);
+        if (oembed) {
+          resolvedTitle = oembed.title;
+          resolvedArtist = oembed.artist;
+          detectedSources.push({
+            title: new URL(validatedUrl).hostname.replace(/^www\./, ''),
+            uri: validatedUrl,
+          });
+        }
+      }
+
+      if (!resolvedTitle && rawQuery) {
+        const dashParts = rawQuery.split(/\s+[-–—]\s+/);
+        if (dashParts.length >= 2) {
+          resolvedTitle = cleanSongTitleForSearch(dashParts[0]) || dashParts[0].trim();
+          resolvedArtist = dashParts.slice(1).join(' - ').trim();
+        } else {
+          resolvedTitle = cleanSongTitleForSearch(rawQuery) || rawQuery;
+        }
+      }
+
+      if (resolvedTitle) {
+        // Look up artist & genre in Apple iTunes Search API
+        try {
+          const itunesQ = [resolvedTitle, resolvedArtist].filter(Boolean).join(' ');
+          const itunesRes = await fetch(
+            `https://itunes.apple.com/search?term=${encodeURIComponent(itunesQ)}&entity=song&limit=5&lang=es_es`,
+            {
+              headers: { Accept: 'application/json', 'User-Agent': 'cmusic-catalog/1.0' },
+              signal: AbortSignal.timeout(4500),
+            }
+          );
+          if (itunesRes.ok) {
+            const itunesData = (await itunesRes.json()) as {
+              results?: Array<{
+                trackName?: string;
+                artistName?: string;
+                collectionName?: string;
+                primaryGenreName?: string;
+              }>;
+            };
+            const top = itunesData.results?.[0];
+            if (top) {
+              if (!resolvedArtist && top.artistName) resolvedArtist = top.artistName.trim();
+              if (top.primaryGenreName) {
+                const mapped = mapItunesGenreToSpanish(top.primaryGenreName, top.collectionName ?? '');
+                resolvedGenre = mapped.genre;
+                resolvedTags = mapped.tags;
+              }
+            }
+          }
+        } catch {
+          // Ignore iTunes errors
+        }
+
+        if (!lyricsRes) {
+          lyricsRes = await fetchChordsFromLaCuerda(resolvedTitle, resolvedArtist || undefined);
+          if (!lyricsRes) {
+            lyricsRes = await fetchRealLyricsFromLrclib(resolvedTitle, resolvedArtist || undefined);
+          }
+        }
+
+        if (lyricsRes?.found) {
+          if (lyricsRes.sourceUrl) {
+            detectedSources.push({
+              title: lyricsRes.sourceName || 'Fuente de acordes',
+              uri: lyricsRes.sourceUrl,
+            });
+          }
+          res.status(200).json({
+            ok: true,
+            result: {
+              found: true,
+              lyricsAvailable: true,
+              reason: '',
+              title: resolvedTitle || lyricsRes.title || '',
+              artist: resolvedArtist || lyricsRes.artist || '',
+              genre: resolvedGenre,
+              originalKey: lyricsRes.originalKey || 'G',
+              bpm: lyricsRes.bpm || 84,
+              timeSignature: lyricsRes.timeSignature || '4/4',
+              tags: resolvedTags.length > 0 ? resolvedTags : ['Acústico'],
+              chordPro: lyricsRes.chordPro,
+              chartSections: [],
+            },
+            sources: detectedSources,
+          });
+          return;
+        }
+      }
+    } catch (err) {
+      console.error('[analyze-link] direct resolver error:', err instanceof Error ? err.message : err);
+    }
+
     const apiKey = process.env.GEMINI_API_KEY;
     if (!apiKey) {
-      res.status(503).json({
-        ok: false,
-        error: 'El servicio de análisis automático no está configurado en el servidor (falta GEMINI_API_KEY). Puedes construir tu hoja y pentagrama manualmente.',
+      res.status(200).json({
+        ok: true,
+        result: {
+          found: false,
+          lyricsAvailable: false,
+          reason:
+            'No encontramos un cifrado público directo para ese enlace. Escribe el título y autor de la canción abajo y pulsa "Buscar letra y acordes reales", o construye tu pentagrama manualmente.',
+        },
+        sources: [],
       });
       return;
     }

@@ -6,6 +6,7 @@ export interface FetchedLyricsChordsResult {
   bpm?: number;
   timeSignature?: '4/4' | '6/8' | '3/4' | '2/4';
   artist?: string;
+  title?: string;
   sourceName?: string;
   sourceUrl?: string;
 }
@@ -38,23 +39,44 @@ const SOLFEGE_MAP: Array<[RegExp, string]> = [
   [/^SI/i, 'B'],
 ];
 
+function stripAccents(str: string): string {
+  return str.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+}
+
 function slugifyLaCuerda(str: string): string {
-  return str
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
+  return stripAccents(str)
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '_')
     .replace(/^_+|_+$/g, '');
 }
 
-function normalizeCompare(str: string): string {
-  return str
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
+export function normalizeCompare(str: string): string {
+  return stripAccents(str)
     .toLowerCase()
     .replace(/[^a-z0-9\s]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+export function cleanSongTitleForSearch(raw: string): string {
+  return raw
+    .replace(/[\(\[\{][^)\]\}]{1,45}[\)\]\}]/g, ' ')
+    .replace(/\b(?:official\s*(?:music\s*)?video|video\s*oficial|audio\s*oficial|lyric\s*video|con\s*letra|en\s*vivo|live|hd|4k|acordes|chords|letra|feat\.?.*|ft\.?.*)$/gi, ' ')
+    .replace(/[|•·]+.*$/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function cleanArtistForSearch(raw?: string): string {
+  if (!raw) return '';
+  const cleaned = raw
+    .replace(/[\(\[\{][^)\]\}]{1,45}[\)\]\}]/g, ' ')
+    .replace(/\b(?:feat\.?|ft\.?|&|y|,|\/).*$/i, '')
+    .replace(/\b(?:official|oficial|topic|vevo|music|música)\b/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (cleaned.toLowerCase() === 'autor desconocido') return '';
+  return cleaned;
 }
 
 function decodeHtmlEntities(input: string): string {
@@ -83,11 +105,6 @@ function decodeHtmlEntities(input: string): string {
     .replace(/&#(\d+);/g, (_m, dec) => String.fromCharCode(Number(dec)));
 }
 
-/**
- * Converts a single chord token (Latin solfège like "SIm7", "SOL/LA", "MIb", "DO#m7"
- * OR American notation like "Bm7", "G/A", "Eb", "C#m7") into clean American notation.
- * Returns null if the token is not a valid musical chord.
- */
 function convertChordTokenToAmerican(rawToken: string): string | null {
   let cleaned = rawToken
     .trim()
@@ -124,7 +141,6 @@ function convertChordTokenToAmerican(rawToken: string): string | null {
 
   if (!cleaned || cleaned.length > 22) return null;
 
-  // Split optional slash bass note (e.g. LA/DO# or G/B)
   const slashParts = cleaned.split('/');
   if (slashParts.length > 2) return null;
 
@@ -133,7 +149,6 @@ function convertChordTokenToAmerican(rawToken: string): string | null {
     let root = '';
     let rest = '';
 
-    // Check Latin solfège first (SOL, DO, RE, MI, FA, LA, SI)
     for (const [re, american] of SOLFEGE_MAP) {
       const m = part.match(re);
       if (m) {
@@ -143,7 +158,6 @@ function convertChordTokenToAmerican(rawToken: string): string | null {
       }
     }
 
-    // Otherwise check standard American letter root (A-G)
     if (!root) {
       const m = part.match(/^([A-G])(#|b)?(.*)$/);
       if (!m) return null;
@@ -151,14 +165,12 @@ function convertChordTokenToAmerican(rawToken: string): string | null {
       rest = (m[2] ?? '') + (m[3] ?? '');
     }
 
-    // Extract accidental (# or b) right after root
     let accidental = '';
     if (rest.startsWith('#') || rest.startsWith('b')) {
       accidental = rest[0];
       rest = rest.slice(1);
     }
 
-    // Normalize common Spanish quality abbreviations
     rest = rest
       .replace(/^men(or)?/i, 'm')
       .replace(/^may(or)?/i, 'maj')
@@ -167,12 +179,10 @@ function convertChordTokenToAmerican(rawToken: string): string | null {
       .replace(/^\(([^)]+)\)$/, '$1');
 
     if (isBass) {
-      // Bass note should only be root + optional accidental
       if (rest.length > 0) return null;
       return `${root}${accidental}`;
     }
 
-    // Validate chord quality suffix (m, min, maj, dim, aug, sus, add, 2-13, #, b, +, -, °, etc.)
     if (
       rest.length > 0 &&
       !/^(?:m|min|maj|M|dim|aug|sus|add|º|°|\+|-|\d|#\d|b\d|\((?:add|sus|#\d|b\d|\d)+\))*$/i.test(
@@ -182,8 +192,6 @@ function convertChordTokenToAmerican(rawToken: string): string | null {
       return null;
     }
 
-    // Guard against Spanish words like "MI", "LA", "SI", "SOL", "DO", "FA", "RE", "A", "E" when lowercase
-    // Only accept single-letter or solfege tokens when properly cased (uppercase root or known chord)
     return `${root}${accidental}${rest}`;
   };
 
@@ -216,7 +224,6 @@ function extractChordMatchesWithColumns(line: string): Array<{ col: number; chor
   let m: RegExpExecArray | null;
   while ((m = tokenRe.exec(line)) !== null) {
     const raw = m[0];
-    // Skip barlines or repeat markers
     if (/^[|/:xX0-9()-]+$/.test(raw)) continue;
     const american = convertChordTokenToAmerican(raw);
     if (american) {
@@ -224,37 +231,6 @@ function extractChordMatchesWithColumns(line: string): Array<{ col: number; chor
     }
   }
   return results;
-}
-
-function isLikelyChordLine(plainLine: string, hadLaCuerdaMarker: boolean): boolean {
-  const trimmed = plainLine.trim();
-  if (!trimmed) return false;
-  // Section headers are NOT chord lines
-  if (formatSectionHeader(trimmed)) return false;
-
-  const tokens = trimmed.split(/\s+/).filter((t) => !/^[|/:()xX0-9-]+$/.test(t));
-  if (tokens.length === 0) return false;
-
-  let chordCount = 0;
-  for (const tok of tokens) {
-    if (convertChordTokenToAmerican(tok)) {
-      chordCount++;
-    }
-  }
-
-  if (hadLaCuerdaMarker && chordCount >= 1 && chordCount / tokens.length >= 0.5) {
-    return true;
-  }
-
-  // Without explicit <div></div> marker, require high ratio of chords and avoid plain Spanish prose
-  if (chordCount >= 1 && chordCount / tokens.length >= 0.75) {
-    // Reject lines that are just Spanish words like "A LA", "SI MI", "A E"
-    const allShortWords = tokens.every((t) => /^(a|e|mi|la|si|do|re|fa|sol)$/i.test(t));
-    if (allShortWords && !hadLaCuerdaMarker) return false;
-    return true;
-  }
-
-  return false;
 }
 
 function formatSectionHeader(rawLine: string): string | null {
@@ -277,7 +253,6 @@ function formatSectionHeader(rawLine: string): string | null {
   for (const [re, label] of patterns) {
     const m = cleaned.match(re);
     if (m) {
-      // Make sure the rest of the line isn't an actual lyric sentence
       const rest = cleaned.slice(m[0].length).replace(/[\s():xX0-9-]/g, '');
       if (rest.length <= 4) {
         const num = m[1] ? ` ${m[1]}` : '';
@@ -288,17 +263,43 @@ function formatSectionHeader(rawLine: string): string | null {
   return null;
 }
 
+function isLikelyChordLine(plainLine: string, hadLaCuerdaMarker: boolean): boolean {
+  const trimmed = plainLine.trim();
+  if (!trimmed) return false;
+  if (formatSectionHeader(trimmed)) return false;
+
+  const tokens = trimmed.split(/\s+/).filter((t) => !/^[|/:()xX0-9-]+$/.test(t));
+  if (tokens.length === 0) return false;
+
+  let chordCount = 0;
+  for (const tok of tokens) {
+    if (convertChordTokenToAmerican(tok)) {
+      chordCount++;
+    }
+  }
+
+  if (hadLaCuerdaMarker && chordCount >= 1 && chordCount / tokens.length >= 0.5) {
+    return true;
+  }
+
+  if (chordCount >= 1 && chordCount / tokens.length >= 0.75) {
+    const allShortWords = tokens.every((t) => /^(a|e|mi|la|si|do|re|fa|sol)$/i.test(t));
+    if (allShortWords && !hadLaCuerdaMarker) return false;
+    return true;
+  }
+
+  return false;
+}
+
 function mergeChordsIntoLyricLine(
   chords: Array<{ col: number; chord: string }>,
   lyricLine: string
 ): string {
-  // Trim trailing whitespace from lyric line while keeping leading indentation alignment intact
   const lyric = lyricLine.replace(/\s+$/, '');
   if (!lyric.trim()) {
     return chords.map((c) => `[${c.chord}]`).join('  ');
   }
 
-  // Sort chords descending by column so inserting doesn't shift earlier offsets
   const sorted = [...chords].sort((a, b) => a.col - b.col);
   let output = '';
   let cursor = 0;
@@ -318,7 +319,6 @@ function mergeChordsIntoLyricLine(
     output += lyric.slice(cursor);
   }
 
-  // Trim excessive leading spaces while keeping inline chord spacing clean
   return output.replace(/^\s+/, '');
 }
 
@@ -329,7 +329,6 @@ function parseLaCuerdaPreToChordPro(rawPreHtml: string): {
   bpm?: number;
   timeSignature?: '4/4' | '6/8' | '3/4' | '2/4';
 } {
-  // Extract optional metadata from header lines before stripping
   let detectedKey: string | undefined;
   let detectedBpm: number | undefined;
   let detectedTimeSig: '4/4' | '6/8' | '3/4' | '2/4' | undefined;
@@ -351,7 +350,6 @@ function parseLaCuerdaPreToChordPro(rawPreHtml: string): {
     detectedKey = normalizeDetectedKey(keyMatch[1]);
   }
 
-  // Split by newlines, preserving whether each line had LaCuerda's <div></div> or <A> chord tags
   const normalizedHtml = rawPreHtml.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
   const rawLines = normalizedHtml.split('\n');
 
@@ -367,7 +365,6 @@ function parseLaCuerdaPreToChordPro(rawPreHtml: string): {
     const hadChordMarker =
       /<div><\/div>/i.test(rawLine) || /<a\b[^>]*>[^<]+<\/a>/i.test(rawLine);
 
-    // Strip HTML tags cleanly without distorting column spacing (remove <div></div> and <A></A>)
     let plain = rawLine
       .replace(/<div><\/div>/gi, '')
       .replace(/<em[^>]*>[\s\S]*?<\/em>/gi, '')
@@ -376,7 +373,6 @@ function parseLaCuerdaPreToChordPro(rawPreHtml: string): {
     plain = decodeHtmlEntities(plain);
 
     const trimmed = plain.trim();
-    // Skip pure metadata/comment preamble lines at top
     if (
       /^(?:tiempo|tempo|bpm|comp[aá]s|escala|tono|tonalidad|afinaci[oó]n|capo|traste|autor|artista|correcci[oó]n|p\.d\.|transcrip)/i.test(
         trimmed
@@ -395,7 +391,6 @@ function parseLaCuerdaPreToChordPro(rawPreHtml: string): {
     });
   }
 
-  // Build ChordPro output merging chord lines with following lyric lines
   const outputLines: string[] = [];
   let totalChords = 0;
   let firstChordDetected: string | undefined;
@@ -438,19 +433,16 @@ function parseLaCuerdaPreToChordPro(rawPreHtml: string): {
 
       if (nextIsLyric) {
         outputLines.push(mergeChordsIntoLyricLine(cur.chords, next.text));
-        i++; // consumed next lyric line
+        i++;
       } else {
-        // Standalone instrumental chord progression line
         outputLines.push(cur.chords.map((c) => `[${c.chord}]`).join('  '));
       }
       continue;
     }
 
-    // Plain lyric line
     outputLines.push(trimmed);
   }
 
-  // Trim leading/trailing blank lines
   while (outputLines.length > 0 && outputLines[0] === '') outputLines.shift();
   while (outputLines.length > 0 && outputLines[outputLines.length - 1] === '') outputLines.pop();
 
@@ -473,12 +465,7 @@ function parseLaCuerdaPreToChordPro(rawPreHtml: string): {
   };
 }
 
-async function fetchLaCuerdaPage(
-  host: string,
-  artistSlug: string,
-  songSlug: string
-): Promise<{ html: string; url: string } | null> {
-  const url = `https://${host}/${artistSlug}/${songSlug}.shtml`;
+async function fetchLaCuerdaPageByUrl(url: string): Promise<{ html: string; url: string } | null> {
   try {
     const res = await fetch(url, {
       headers: {
@@ -500,6 +487,45 @@ async function fetchLaCuerdaPage(
   }
 }
 
+export async function fetchLaCuerdaDirectUrl(
+  rawUrl: string
+): Promise<FetchedLyricsChordsResult | null> {
+  try {
+    const parsed = new URL(rawUrl);
+    if (!parsed.hostname.toLowerCase().endsWith('lacuerda.net')) return null;
+    const page = await fetchLaCuerdaPageByUrl(parsed.toString());
+    if (!page) return null;
+    const preMatch = page.html.match(/<div\s+id=["']?t_body["']?\s*><pre>([\s\S]*?)<\/pre>/i);
+    if (!preMatch) return null;
+    const result = parseLaCuerdaPreToChordPro(preMatch[1]);
+    if (result.chordCount < 2 || result.chordPro.split('\n').length < 3) return null;
+
+    const titleMatch = page.html.match(/<title>([^<]+)<\/title>/i);
+    const titleParts = titleMatch
+      ? decodeHtmlEntities(titleMatch[1])
+          .replace(/acordes\s+de\s+/i, '')
+          .split(/[:,|-]/)
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : [];
+
+    return {
+      found: true,
+      hasChords: true,
+      chordPro: result.chordPro,
+      originalKey: result.originalKey,
+      bpm: result.bpm,
+      timeSignature: result.timeSignature,
+      title: titleParts[0] || undefined,
+      artist: titleParts[1] || undefined,
+      sourceName: 'LaCuerda.net',
+      sourceUrl: page.url,
+    };
+  } catch {
+    return null;
+  }
+}
+
 interface LaCuerdaCandidate {
   artistSlug: string;
   artistName: string;
@@ -508,27 +534,17 @@ interface LaCuerdaCandidate {
   score: number;
 }
 
-async function searchLaCuerdaCandidates(
-  title: string,
-  artist?: string
+async function queryLaCuerdaSearch(
+  asciiQuery: string,
+  titleNorm: string,
+  artistNorm: string,
+  seen: Set<string>
 ): Promise<LaCuerdaCandidate[]> {
-  const candidates: LaCuerdaCandidate[] = [];
-  const titleNorm = normalizeCompare(title);
-  const artistNorm = artist ? normalizeCompare(artist) : '';
-
-  // Direct slug attempt first if artist is known (highest priority)
-  if (artist && artist.trim().length >= 2) {
-    candidates.push({
-      artistSlug: slugifyLaCuerda(artist),
-      artistName: artist.trim(),
-      songTitle: title.trim(),
-      songSlug: slugifyLaCuerda(title),
-      score: 1000,
-    });
-  }
+  const found: LaCuerdaCandidate[] = [];
+  if (asciiQuery.length < 2) return found;
 
   try {
-    const searchUrl = `https://acordes.lacuerda.net/busca.php?canc=1&exp=${encodeURIComponent(title.trim())}`;
+    const searchUrl = `https://acordes.lacuerda.net/busca.php?canc=1&exp=${encodeURIComponent(asciiQuery)}`;
     const res = await fetch(searchUrl, {
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
@@ -536,7 +552,7 @@ async function searchLaCuerdaCandidates(
       },
       signal: AbortSignal.timeout(5500),
     });
-    if (!res.ok) return candidates;
+    if (!res.ok) return found;
     const buf = await res.arrayBuffer();
     const utf8 = new TextDecoder('utf-8').decode(buf);
     const html = /charset\s*=\s*utf-8/i.test(utf8)
@@ -546,7 +562,7 @@ async function searchLaCuerdaCandidates(
     const blockRe =
       /<a\s+href="\/([a-z0-9_]+)\/">([^<]+)<\/a>[\s\S]*?<ul\s+class=b_main[^>]*>([\s\S]*?)<\/ul>/gi;
     let blockMatch: RegExpExecArray | null;
-    const seen = new Set<string>(candidates.map((c) => `${c.artistSlug}/${c.songSlug}`));
+    const queryWords = titleNorm.split(' ').filter((w) => w.length >= 2);
 
     while ((blockMatch = blockRe.exec(html)) !== null) {
       const artistSlug = blockMatch[1];
@@ -566,17 +582,33 @@ async function searchLaCuerdaCandidates(
         const songCandNorm = normalizeCompare(songTitle);
         let score = 0;
 
-        if (songCandNorm === titleNorm) score += 120;
-        else if (songCandNorm.startsWith(titleNorm) || titleNorm.startsWith(songCandNorm)) score += 75;
-        else if (songCandNorm.includes(titleNorm)) score += 40;
-        else continue; // Ignore unrelated titles
-
-        if (artistNorm) {
-          if (artistCandNorm === artistNorm) score += 100;
-          else if (artistCandNorm.includes(artistNorm) || artistNorm.includes(artistCandNorm)) score += 65;
+        if (songCandNorm === titleNorm) {
+          score += 140;
+        } else if (songCandNorm.startsWith(titleNorm) || titleNorm.startsWith(songCandNorm)) {
+          score += 85;
+        } else if (songCandNorm.includes(titleNorm) || titleNorm.includes(songCandNorm)) {
+          score += 55;
+        } else {
+          // Word overlap check for queries that contain artist name or minor phrasing differences
+          const songWords = songCandNorm.split(' ').filter((w) => w.length >= 2);
+          const matchedWords = songWords.filter((w) => queryWords.includes(w));
+          const overlapRatio = songWords.length > 0 ? matchedWords.length / songWords.length : 0;
+          if (matchedWords.length >= 2 && overlapRatio >= 0.65) {
+            score += Math.round(overlapRatio * 60);
+          } else {
+            continue;
+          }
         }
 
-        candidates.push({
+        // Boost if artist name appears either in explicit artist parameter or inside the user's combined query
+        if (artistNorm) {
+          if (artistCandNorm === artistNorm) score += 110;
+          else if (artistCandNorm.includes(artistNorm) || artistNorm.includes(artistCandNorm)) score += 70;
+        } else if (artistCandNorm.length >= 4 && titleNorm.includes(artistCandNorm)) {
+          score += 90;
+        }
+
+        found.push({
           artistSlug,
           artistName,
           songTitle,
@@ -589,6 +621,55 @@ async function searchLaCuerdaCandidates(
     console.error('[lacuerda-search] error:', err instanceof Error ? err.message : err);
   }
 
+  return found;
+}
+
+async function searchLaCuerdaCandidates(
+  title: string,
+  artist?: string
+): Promise<LaCuerdaCandidate[]> {
+  const cleanedTitle = cleanSongTitleForSearch(title) || title.trim();
+  const cleanedArtist = cleanArtistForSearch(artist);
+  const titleNorm = normalizeCompare(cleanedTitle);
+  const artistNorm = cleanedArtist ? normalizeCompare(cleanedArtist) : '';
+
+  const candidates: LaCuerdaCandidate[] = [];
+  const seen = new Set<string>();
+
+  if (cleanedArtist.length >= 2) {
+    const aSlug = slugifyLaCuerda(cleanedArtist);
+    const sSlug = slugifyLaCuerda(cleanedTitle);
+    if (aSlug && sSlug) {
+      seen.add(`${aSlug}/${sSlug}`);
+      candidates.push({
+        artistSlug: aSlug,
+        artistName: cleanedArtist,
+        songTitle: cleanedTitle,
+        songSlug: sSlug,
+        score: 1000,
+      });
+    }
+  }
+
+  // IMPORTANT: LaCuerda's busca.php expects Latin-1/ASCII — send accent-stripped query!
+  const asciiQuery = stripAccents(cleanedTitle).replace(/[^a-zA-Z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+  const primaryResults = await queryLaCuerdaSearch(asciiQuery, titleNorm, artistNorm, seen);
+  candidates.push(...primaryResults);
+
+  // If the user typed "Title Artist" together (e.g. "Tu Fidelidad Marcos Witt"), retry with shorter prefix
+  const words = asciiQuery.split(' ').filter(Boolean);
+  if (primaryResults.length === 0 && words.length >= 3) {
+    const shorterQuery = words.slice(0, Math.min(3, words.length - 1)).join(' ');
+    const retryResults = await queryLaCuerdaSearch(shorterQuery, titleNorm, artistNorm, seen);
+    candidates.push(...retryResults);
+
+    if (retryResults.length === 0 && words.length >= 4) {
+      const twoWordQuery = words.slice(0, 2).join(' ');
+      const retryTwo = await queryLaCuerdaSearch(twoWordQuery, titleNorm, artistNorm, seen);
+      candidates.push(...retryTwo);
+    }
+  }
+
   return candidates.sort((a, b) => b.score - a.score);
 }
 
@@ -596,99 +677,242 @@ export async function fetchChordsFromLaCuerda(
   title: string,
   artist?: string
 ): Promise<FetchedLyricsChordsResult | null> {
+  const tryCandidates = async (
+    candidates: LaCuerdaCandidate[]
+  ): Promise<FetchedLyricsChordsResult | null> => {
+    for (const cand of candidates.slice(0, 5)) {
+      const url = `https://acordes.lacuerda.net/${cand.artistSlug}/${cand.songSlug}.shtml`;
+      const page = await fetchLaCuerdaPageByUrl(url);
+      if (!page) continue;
+
+      const preMatch = page.html.match(/<div\s+id=["']?t_body["']?\s*><pre>([\s\S]*?)<\/pre>/i);
+      if (!preMatch) continue;
+
+      const parsed = parseLaCuerdaPreToChordPro(preMatch[1]);
+      if (parsed.chordCount >= 3 && parsed.chordPro.split('\n').length >= 4) {
+        return {
+          found: true,
+          hasChords: true,
+          chordPro: parsed.chordPro,
+          originalKey: parsed.originalKey,
+          bpm: parsed.bpm,
+          timeSignature: parsed.timeSignature,
+          artist: cand.artistName,
+          title: cand.songTitle,
+          sourceName: 'LaCuerda.net',
+          sourceUrl: page.url,
+        };
+      }
+    }
+    return null;
+  };
+
   const candidates = await searchLaCuerdaCandidates(title, artist);
+  const firstHit = await tryCandidates(candidates);
+  if (firstHit) return firstHit;
 
-  for (const cand of candidates.slice(0, 4)) {
-    const page = await fetchLaCuerdaPage('acordes.lacuerda.net', cand.artistSlug, cand.songSlug);
-    if (!page) continue;
-
-    const preMatch = page.html.match(/<div\s+id=["']?t_body["']?\s*><pre>([\s\S]*?)<\/pre>/i);
-    if (!preMatch) continue;
-
-    const parsed = parseLaCuerdaPreToChordPro(preMatch[1]);
-    if (parsed.chordCount >= 3 && parsed.chordPro.split('\n').length >= 4) {
-      return {
-        found: true,
-        hasChords: true,
-        chordPro: parsed.chordPro,
-        originalKey: parsed.originalKey,
-        bpm: parsed.bpm,
-        timeSignature: parsed.timeSignature,
-        artist: cand.artistName,
-        sourceName: 'LaCuerda.net',
-        sourceUrl: page.url,
-      };
+  // If no artist was supplied (or initial lookup missed due to ñ/accents in LaCuerda search),
+  // look up top artists on Apple iTunes and test their direct LaCuerda slugs.
+  if (!cleanArtistForSearch(artist)) {
+    try {
+      const cleanedTitle = cleanSongTitleForSearch(title) || title.trim();
+      const sSlug = slugifyLaCuerda(cleanedTitle);
+      const itunesRes = await fetch(
+        `https://itunes.apple.com/search?term=${encodeURIComponent(cleanedTitle)}&entity=song&limit=5&lang=es_es`,
+        {
+          headers: { Accept: 'application/json', 'User-Agent': 'cmusic-catalog/1.0' },
+          signal: AbortSignal.timeout(4000),
+        }
+      );
+      if (itunesRes.ok && sSlug) {
+        const data = (await itunesRes.json()) as {
+          results?: Array<{ artistName?: string; trackName?: string }>;
+        };
+        const seenArtists = new Set<string>();
+        const slugCands: LaCuerdaCandidate[] = [];
+        for (const item of data.results ?? []) {
+          const cleanArt = cleanArtistForSearch(item.artistName);
+          const aSlug = slugifyLaCuerda(cleanArt);
+          if (!aSlug || seenArtists.has(aSlug)) continue;
+          seenArtists.add(aSlug);
+          slugCands.push({
+            artistSlug: aSlug,
+            artistName: cleanArt,
+            songTitle: cleanedTitle,
+            songSlug: sSlug,
+            score: 500,
+          });
+        }
+        const itunesHit = await tryCandidates(slugCands);
+        if (itunesHit) return itunesHit;
+      }
+    } catch {
+      // Ignore iTunes assist timeout
     }
   }
 
   return null;
 }
 
+function formatPlainLyricsToChordPro(plainLyrics: string): string {
+  const paragraphs = plainLyrics
+    .replace(/\r\n/g, '\n')
+    .trim()
+    .split(/\n{2,}/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+
+  return paragraphs
+    .map((p, idx) => `${idx === 0 ? '[Verso 1]' : idx === 1 ? '[Coro]' : `[Estrofa ${idx + 1}]`}\n${p}`)
+    .join('\n\n');
+}
+
 export async function fetchRealLyricsFromLrclib(
   title: string,
   artist?: string
 ): Promise<FetchedLyricsChordsResult | null> {
-  try {
-    const query = [title.trim(), artist?.trim()].filter(Boolean).join(' ');
-    const res = await fetch(
-      `https://lrclib.net/api/search?q=${encodeURIComponent(query)}`,
-      {
-        headers: { Accept: 'application/json', 'User-Agent': 'cmusic-lyrics/1.0' },
-        signal: AbortSignal.timeout(5000),
+  const cleanedTitle = cleanSongTitleForSearch(title) || title.trim();
+  const cleanedArtist = cleanArtistForSearch(artist);
+
+  const queries = [
+    [cleanedTitle, cleanedArtist].filter(Boolean).join(' '),
+    cleanedTitle,
+  ].filter((q, idx, arr) => q.length >= 2 && arr.indexOf(q) === idx);
+
+  for (const query of queries) {
+    try {
+      const res = await fetch(
+        `https://lrclib.net/api/search?q=${encodeURIComponent(query)}`,
+        {
+          headers: { Accept: 'application/json', 'User-Agent': 'cmusic-lyrics/1.0' },
+          signal: AbortSignal.timeout(5000),
+        }
+      );
+      if (!res.ok) continue;
+
+      const items = (await res.json()) as Array<{
+        trackName?: string;
+        artistName?: string;
+        plainLyrics?: string;
+      }>;
+
+      const titleNorm = normalizeCompare(cleanedTitle);
+      const artistNorm = cleanedArtist ? normalizeCompare(cleanedArtist) : '';
+
+      const withLyrics = items.filter(
+        (item) => typeof item.plainLyrics === 'string' && item.plainLyrics.trim().length > 40
+      );
+      if (withLyrics.length === 0) continue;
+
+      let best = withLyrics[0];
+      let bestScore = -1;
+      for (let i = 0; i < withLyrics.length; i++) {
+        const it = withLyrics[i];
+        const tNorm = normalizeCompare(it.trackName ?? '');
+        const aNorm = normalizeCompare(it.artistName ?? '');
+        let score = Math.max(0, 10 - i);
+        if (tNorm === titleNorm) score += 100;
+        else if (tNorm.includes(titleNorm) || titleNorm.includes(tNorm)) score += 50;
+        if (artistNorm && (aNorm.includes(artistNorm) || artistNorm.includes(aNorm))) score += 60;
+        if (score > bestScore) {
+          bestScore = score;
+          best = it;
+        }
       }
-    );
+
+      return {
+        found: true,
+        hasChords: false,
+        chordPro: formatPlainLyricsToChordPro(best.plainLyrics ?? ''),
+        artist: best.artistName?.trim() || artist,
+        title: best.trackName?.trim() || cleanedTitle,
+        sourceName: 'LRCLIB (Letra oficial)',
+      };
+    } catch (err) {
+      console.error('[lrclib] error:', err instanceof Error ? err.message : err);
+    }
+  }
+
+  // Secondary official lyrics fallback: lyrics.ovh (requires artist + title)
+  if (cleanedArtist && cleanedTitle) {
+    try {
+      const res = await fetch(
+        `https://api.lyrics.ovh/v1/${encodeURIComponent(cleanedArtist)}/${encodeURIComponent(cleanedTitle)}`,
+        {
+          headers: { Accept: 'application/json' },
+          signal: AbortSignal.timeout(4500),
+        }
+      );
+      if (res.ok) {
+        const data = (await res.json()) as { lyrics?: string };
+        if (typeof data.lyrics === 'string' && data.lyrics.trim().length > 40) {
+          return {
+            found: true,
+            hasChords: false,
+            chordPro: formatPlainLyricsToChordPro(data.lyrics),
+            artist: cleanedArtist,
+            title: cleanedTitle,
+            sourceName: 'Lyrics.ovh (Letra oficial)',
+          };
+        }
+      }
+    } catch {
+      // Ignore fallback timeout
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Extracts song title & artist from YouTube / Spotify / SoundCloud links via official public oEmbed endpoints.
+ */
+export async function extractTrackMetaFromLink(
+  rawUrl: string
+): Promise<{ title: string; artist: string } | null> {
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase();
+
+    let oembedUrl: string | null = null;
+    if (host.includes('youtube.com') || host === 'youtu.be') {
+      oembedUrl = `https://www.youtube.com/oembed?url=${encodeURIComponent(rawUrl)}&format=json`;
+    } else if (host.includes('spotify.com')) {
+      oembedUrl = `https://open.spotify.com/oembed?url=${encodeURIComponent(rawUrl)}`;
+    } else if (host.includes('soundcloud.com')) {
+      oembedUrl = `https://soundcloud.com/oembed?format=json&url=${encodeURIComponent(rawUrl)}`;
+    }
+
+    if (!oembedUrl) return null;
+
+    const res = await fetch(oembedUrl, {
+      headers: { Accept: 'application/json', 'User-Agent': 'cmusic-oembed/1.0' },
+      signal: AbortSignal.timeout(5000),
+    });
     if (!res.ok) return null;
+    const data = (await res.json()) as { title?: string; author_name?: string };
+    const rawTitle = (data.title ?? '').trim();
+    const rawAuthor = (data.author_name ?? '').trim();
+    if (!rawTitle) return null;
 
-    const items = (await res.json()) as Array<{
-      trackName?: string;
-      artistName?: string;
-      plainLyrics?: string;
-    }>;
-
-    const titleNorm = normalizeCompare(title);
-    const artistNorm = artist ? normalizeCompare(artist) : '';
-
-    const withLyrics = items.filter(
-      (item) => typeof item.plainLyrics === 'string' && item.plainLyrics.trim().length > 40
-    );
-    if (withLyrics.length === 0) return null;
-
-    let best = withLyrics[0];
-    let bestScore = -1;
-    for (let i = 0; i < withLyrics.length; i++) {
-      const it = withLyrics[i];
-      const tNorm = normalizeCompare(it.trackName ?? '');
-      const aNorm = normalizeCompare(it.artistName ?? '');
-      let score = Math.max(0, 10 - i);
-      if (tNorm === titleNorm) score += 100;
-      else if (tNorm.includes(titleNorm) || titleNorm.includes(tNorm)) score += 50;
-      if (artistNorm && (aNorm.includes(artistNorm) || artistNorm.includes(aNorm))) score += 60;
-      if (score > bestScore) {
-        bestScore = score;
-        best = it;
+    // Split common "Artist - Song Title" format from YouTube/SoundCloud titles
+    const dashParts = rawTitle.split(/\s+[-–—]\s+/);
+    if (dashParts.length >= 2) {
+      const left = cleanArtistForSearch(dashParts[0]);
+      const right = cleanSongTitleForSearch(dashParts.slice(1).join(' - '));
+      if (right.length >= 2) {
+        return {
+          title: right,
+          artist: left || cleanArtistForSearch(rawAuthor),
+        };
       }
     }
 
-    // Format paragraphs cleanly with section labels
-    const paragraphs = (best.plainLyrics ?? '')
-      .trim()
-      .split(/\n{2,}/)
-      .map((p) => p.trim())
-      .filter(Boolean);
-
-    const formatted = paragraphs
-      .map((p, idx) => `${idx === 0 ? '[Verso 1]' : idx === 1 ? '[Coro]' : `[Estrofa ${idx + 1}]`}\n${p}`)
-      .join('\n\n');
-
     return {
-      found: true,
-      hasChords: false,
-      chordPro: formatted,
-      artist: best.artistName?.trim() || artist,
-      sourceName: 'LRCLIB (Letra oficial)',
+      title: cleanSongTitleForSearch(rawTitle) || rawTitle,
+      artist: cleanArtistForSearch(rawAuthor),
     };
-  } catch (err) {
-    console.error('[lrclib] error:', err instanceof Error ? err.message : err);
+  } catch {
     return null;
   }
 }
