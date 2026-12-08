@@ -940,11 +940,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           return { ...s, audioTracks: s.audioTracks.filter((t) => t.id !== trackId) };
         })
       );
+      if (activeAudioTrack?.id === trackId) {
+        audioStudyEngine.pause();
+        setActiveAudioTrack(null);
+        setActiveAudioSong(null);
+      }
       if (storageIdToDelete) {
         await deleteFileBlob(storageIdToDelete).catch(() => {});
       }
     },
-    [setScopedSongs]
+    [setScopedSongs, activeAudioTrack]
   );
 
   // Events CRUD (Workspace-scoped)

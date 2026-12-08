@@ -166,6 +166,7 @@ export interface Song {
   id: string;
   title: string;
   artist: string;
+  genre?: string;
   projects: ProjectId[];
   originalKey: string;
   bpm: number;

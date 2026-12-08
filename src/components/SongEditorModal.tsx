@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   Camera,
@@ -59,6 +59,7 @@ interface SongEditorModalProps {
   onSave: (data: {
     title: string;
     artist: string;
+    genre?: string;
     projects: ProjectId[];
     originalKey: string;
     bpm: number;
@@ -93,6 +94,7 @@ interface AnalyzeApiResponse {
     reason?: string;
     title?: string;
     artist?: string;
+    genre?: string;
     originalKey?: string;
     bpm?: number;
     timeSignature?: TimeSignature;
@@ -114,6 +116,18 @@ export const SongEditorModal: React.FC<SongEditorModalProps> = ({
   const [modalTab, setModalTab] = useState<ModalTab>('details');
   const [title, setTitle] = useState(initialSong?.title ?? '');
   const [artist, setArtist] = useState(initialSong?.artist ?? '');
+  const [genre, setGenre] = useState(initialSong?.genre ?? '');
+  const [lookingUpTitle, setLookingUpTitle] = useState(false);
+  const [autoFillBadge, setAutoFillBadge] = useState<string | null>(null);
+  const lastAutoArtistRef = useRef<string>('');
+  const lastAutoGenreRef = useRef<string>('');
+  const tagsTouchedRef = useRef<boolean>(Boolean(initialSong));
+  const lastQueriedTitleRef = useRef<string>(initialSong?.title?.trim().toLowerCase() ?? '');
+  const lookupAbortRef = useRef<AbortController | null>(null);
+  const artistRef = useRef(artist);
+  const genreRef = useRef(genre);
+  artistRef.current = artist;
+  genreRef.current = genre;
   const [projects, setProjects] = useState<ProjectId[]>(() => {
     if (initialSong?.projects) return initialSong.projects;
     if (defaultProject && workspaceProjects.some((p) => p.id === defaultProject)) {
@@ -221,8 +235,158 @@ export const SongEditorModal: React.FC<SongEditorModalProps> = ({
   };
 
   const toggleTag = (tag: SongTag) => {
+    tagsTouchedRef.current = true;
     setTags((prev) => (prev.includes(tag) ? prev.filter((t) => t !== tag) : [...prev, tag]));
   };
+
+  // Helper to translate iTunes genre names to natural Spanish if static fallback is used
+  const mapExternalGenreToSpanish = (
+    rawGenre: string
+  ): { genre: string; tags: SongTag[] } => {
+    const lower = rawGenre.toLowerCase();
+    if (lower.includes('christian') || lower.includes('gospel') || lower.includes('worship')) {
+      return { genre: 'Adoración / Cristiana', tags: ['Adoración'] };
+    }
+    if (lower.includes('bolero') || lower.includes('balada')) {
+      return { genre: 'Bolero / Balada', tags: ['Bolero / Balada'] };
+    }
+    if (lower.includes('salsa') || lower.includes('tropical') || lower.includes('merengue') || lower.includes('bachata')) {
+      return { genre: 'Salsa / Tropical', tags: ['Latino / Bailable'] };
+    }
+    if (lower.includes('rock')) {
+      return { genre: 'Rock', tags: ['Pop / Rock'] };
+    }
+    if (lower.includes('pop')) {
+      return { genre: lower.includes('latin') || lower.includes('spanish') ? 'Pop Latino' : 'Pop', tags: ['Pop / Rock'] };
+    }
+    if (lower.includes('latin') || lower.includes('música mexicana') || lower.includes('urbano')) {
+      return { genre: 'Música Latina', tags: ['Latino / Bailable'] };
+    }
+    if (lower.includes('jazz') || lower.includes('blues') || lower.includes('acoustic') || lower.includes('singer')) {
+      return { genre: rawGenre, tags: ['Acústico'] };
+    }
+    return { genre: rawGenre, tags: [] };
+  };
+
+  const runTitleLookup = useCallback(
+    async (rawTitle: string, forceOverwrite = false) => {
+      const cleanTitle = rawTitle.trim();
+      if (cleanTitle.length < 3) return;
+
+      lookupAbortRef.current?.abort();
+      const controller = new AbortController();
+      lookupAbortRef.current = controller;
+      setLookingUpTitle(true);
+
+      try {
+        let foundArtist = '';
+        let foundGenre = '';
+        let foundTags: SongTag[] = [];
+
+        const res = await fetch('/api/songs/lookup-title', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ title: cleanTitle }),
+          signal: controller.signal,
+        });
+
+        if (res.ok) {
+          const data = (await res.json()) as {
+            ok?: boolean;
+            result?: { found?: boolean; artist?: string; genre?: string; tags?: SongTag[] };
+          };
+          if (data.ok && data.result?.found) {
+            foundArtist = data.result.artist?.trim() ?? '';
+            foundGenre = data.result.genre?.trim() ?? '';
+            foundTags = Array.isArray(data.result.tags) ? data.result.tags : [];
+          }
+        } else if (res.status === 404 || res.status === 503 || res.status === 502) {
+          // Real public music catalog fallback (works even on static deployments without Express)
+          const itunesRes = await fetch(
+            `https://itunes.apple.com/search?term=${encodeURIComponent(cleanTitle)}&entity=song&limit=3`,
+            { signal: controller.signal }
+          );
+          if (itunesRes.ok) {
+            const itunesData = (await itunesRes.json()) as {
+              results?: Array<{ artistName?: string; primaryGenreName?: string }>;
+            };
+            const top = itunesData.results?.[0];
+            if (top?.artistName) {
+              foundArtist = top.artistName.trim();
+              if (top.primaryGenreName) {
+                const mapped = mapExternalGenreToSpanish(top.primaryGenreName);
+                foundGenre = mapped.genre;
+                foundTags = mapped.tags;
+              }
+            }
+          }
+        }
+
+        if (controller.signal.aborted) return;
+
+        if (foundArtist || foundGenre) {
+          const canUpdateArtist =
+            forceOverwrite ||
+            !artistRef.current.trim() ||
+            artistRef.current.trim() === lastAutoArtistRef.current;
+          const canUpdateGenre =
+            forceOverwrite ||
+            !genreRef.current.trim() ||
+            genreRef.current.trim() === lastAutoGenreRef.current;
+
+          if (foundArtist && canUpdateArtist) {
+            setArtist(foundArtist);
+            lastAutoArtistRef.current = foundArtist;
+          }
+          if (foundGenre && canUpdateGenre) {
+            setGenre(foundGenre);
+            lastAutoGenreRef.current = foundGenre;
+          }
+          if (foundTags.length > 0 && (forceOverwrite || !tagsTouchedRef.current)) {
+            setTags(foundTags);
+          }
+
+          const summary = [foundArtist, foundGenre].filter(Boolean).join(' · ');
+          setAutoFillBadge(summary ? `Detectado automáticamente: ${summary}` : null);
+        }
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        // Silently ignore transient network issues while typing
+      } finally {
+        if (!controller.signal.aborted) {
+          setLookingUpTitle(false);
+        }
+      }
+    },
+    []
+  );
+
+  // Automatic debounced lookup when the user types a song title
+  useEffect(() => {
+    const clean = title.trim();
+    const normalized = clean.toLowerCase();
+
+    if (clean.length < 3) {
+      setAutoFillBadge(null);
+      return;
+    }
+    if (normalized === lastQueriedTitleRef.current) return;
+
+    const timerId = window.setTimeout(() => {
+      lastQueriedTitleRef.current = normalized;
+      void runTitleLookup(clean, false);
+    }, 650);
+
+    return () => {
+      window.clearTimeout(timerId);
+    };
+  }, [title, runTitleLookup]);
+
+  useEffect(() => {
+    return () => {
+      lookupAbortRef.current?.abort();
+    };
+  }, []);
 
   const handleAnalyzeLink = async () => {
     const trimmedLink = linkInput.trim();
@@ -284,8 +448,18 @@ export const SongEditorModal: React.FC<SongEditorModalProps> = ({
           ? res.originalKey
           : originalKey;
 
-      if (res.title) setTitle(res.title);
-      if (res.artist) setArtist(res.artist);
+      if (res.title) {
+        setTitle(res.title);
+        lastQueriedTitleRef.current = res.title.trim().toLowerCase();
+      }
+      if (res.artist) {
+        setArtist(res.artist);
+        lastAutoArtistRef.current = res.artist;
+      }
+      if (res.genre) {
+        setGenre(res.genre);
+        lastAutoGenreRef.current = res.genre;
+      }
       setOriginalKey(nextKey);
       if (res.bpm) setBpm(res.bpm);
       if (res.timeSignature) setTimeSignature(res.timeSignature);
@@ -353,6 +527,7 @@ export const SongEditorModal: React.FC<SongEditorModalProps> = ({
     onSave({
       title: title.trim(),
       artist: artist.trim() || 'Autor desconocido',
+      genre: genre.trim() || undefined,
       projects,
       originalKey,
       bpm: Math.max(40, Math.min(220, Number(bpm) || 84)),
@@ -532,34 +707,95 @@ export const SongEditorModal: React.FC<SongEditorModalProps> = ({
                   )}
                 </div>
 
-                {/* Metadata Fields */}
-                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                  <div>
-                    <label className="block text-xs font-medium text-zinc-300 mb-1.5">
-                      Título de la canción
-                    </label>
-                    <input
-                      type="text"
-                      required
-                      value={title}
-                      onChange={(e) => setTitle(e.target.value)}
-                      placeholder="Ej. Sabor a Mí / Tu Fidelidad"
-                      className="w-full h-10 rounded-lg border border-zinc-800 bg-[#09090b] px-3 text-sm text-white focus:border-blue-500 focus:outline-none"
-                    />
+                {/* Metadata Fields: Title (auto-fills Author & Genre), Author, Genre */}
+                <div className="space-y-2">
+                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+                    <div>
+                      <div className="flex items-center justify-between gap-2 mb-1.5">
+                        <label className="block text-xs font-medium text-zinc-300">
+                          Título de la canción
+                        </label>
+                        {title.trim().length >= 3 && (
+                          <button
+                            type="button"
+                            disabled={lookingUpTitle}
+                            onClick={() => {
+                              lastQueriedTitleRef.current = title.trim().toLowerCase();
+                              void runTitleLookup(title, true);
+                            }}
+                            className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-400 hover:text-blue-300 disabled:opacity-50"
+                            title="Volver a detectar autor y género automáticamente"
+                          >
+                            {lookingUpTitle ? (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            ) : (
+                              <Sparkles className="w-3 h-3 text-amber-400" />
+                            )}
+                            <span>{lookingUpTitle ? 'Buscando...' : 'Autocompletar'}</span>
+                          </button>
+                        )}
+                      </div>
+                      <input
+                        type="text"
+                        required
+                        value={title}
+                        onChange={(e) => {
+                          setTitle(e.target.value);
+                          setAutoFillBadge(null);
+                        }}
+                        placeholder="Ej. Sabor a Mí / Tu Fidelidad"
+                        className="w-full h-10 rounded-lg border border-zinc-800 bg-[#09090b] px-3 text-sm text-white focus:border-blue-500 focus:outline-none"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-medium text-zinc-300 mb-1.5">
+                        Autor / Artista
+                      </label>
+                      <input
+                        type="text"
+                        value={artist}
+                        onChange={(e) => setArtist(e.target.value)}
+                        placeholder={
+                          lookingUpTitle
+                            ? 'Detectando autor...'
+                            : 'Se llena automáticamente...'
+                        }
+                        className="w-full h-10 rounded-lg border border-zinc-800 bg-[#09090b] px-3 text-sm text-white placeholder:text-zinc-500 focus:border-blue-500 focus:outline-none"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-medium text-zinc-300 mb-1.5">
+                        Género musical
+                      </label>
+                      <input
+                        type="text"
+                        value={genre}
+                        onChange={(e) => setGenre(e.target.value)}
+                        placeholder={
+                          lookingUpTitle
+                            ? 'Detectando género...'
+                            : 'Ej. Adoración, Bolero, Salsa...'
+                        }
+                        className="w-full h-10 rounded-lg border border-zinc-800 bg-[#09090b] px-3 text-sm text-white placeholder:text-zinc-500 focus:border-blue-500 focus:outline-none"
+                      />
+                    </div>
                   </div>
 
-                  <div>
-                    <label className="block text-xs font-medium text-zinc-300 mb-1.5">
-                      Autor / Artista
-                    </label>
-                    <input
-                      type="text"
-                      value={artist}
-                      onChange={(e) => setArtist(e.target.value)}
-                      placeholder="Ej. Álvaro Carrillo / Marcos Witt"
-                      className="w-full h-10 rounded-lg border border-zinc-800 bg-[#09090b] px-3 text-sm text-white focus:border-blue-500 focus:outline-none"
-                    />
-                  </div>
+                  {lookingUpTitle && (
+                    <p className="flex items-center gap-1.5 text-[11px] text-blue-300">
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                      <span>Identificando autor y género para &ldquo;{title.trim()}&rdquo;...</span>
+                    </p>
+                  )}
+
+                  {!lookingUpTitle && autoFillBadge && (
+                    <p className="flex items-center gap-1.5 text-[11px] text-emerald-400">
+                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                      <span>{autoFillBadge}</span>
+                    </p>
+                  )}
                 </div>
 
                 {/* Projects Assignment */}

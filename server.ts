@@ -3,7 +3,7 @@ import express from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { GoogleGenAI } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -336,6 +336,223 @@ async function startServer() {
     }
   });
 
+  function mapItunesGenreToSpanish(
+    rawGenre: string,
+    collectionName = ''
+  ): { genre: string; tags: string[] } {
+    const lower = `${rawGenre} ${collectionName}`.toLowerCase();
+    if (
+      lower.includes('christian') ||
+      lower.includes('cristian') ||
+      lower.includes('gospel') ||
+      lower.includes('worship') ||
+      lower.includes('adoraci') ||
+      lower.includes('alabanza') ||
+      lower.includes('inspirational') ||
+      lower.includes('inspiraci') ||
+      lower.includes('religios')
+    ) {
+      return { genre: 'Adoración / Cristiana', tags: ['Adoración'] };
+    }
+    const gLower = rawGenre.toLowerCase();
+    if (gLower.includes('bolero') || gLower.includes('balada')) {
+      return { genre: 'Bolero / Balada', tags: ['Bolero / Balada'] };
+    }
+    if (gLower.includes('salsa') || gLower.includes('tropical') || gLower.includes('merengue') || gLower.includes('bachata')) {
+      return { genre: 'Salsa / Tropical', tags: ['Latino / Bailable'] };
+    }
+    if (gLower.includes('rock')) {
+      return { genre: gLower.includes('latin') || gLower.includes('español') ? 'Rock en Español' : 'Rock', tags: ['Pop / Rock'] };
+    }
+    if (gLower.includes('pop')) {
+      return { genre: gLower.includes('latin') || gLower.includes('spanish') ? 'Pop Latino' : 'Pop', tags: ['Pop / Rock'] };
+    }
+    if (gLower.includes('latin') || gLower.includes('urbano') || gLower.includes('mexicana') || gLower.includes('reggaeton')) {
+      return { genre: 'Música Latina', tags: ['Latino / Bailable'] };
+    }
+    if (gLower.includes('jazz') || gLower.includes('blues') || gLower.includes('singer') || gLower.includes('acoustic') || gLower.includes('folk')) {
+      return { genre: rawGenre, tags: ['Acústico'] };
+    }
+    if (gLower.includes('classical') || gLower.includes('clásica')) {
+      return { genre: 'Clásica', tags: ['Acústico'] };
+    }
+    return { genre: rawGenre, tags: [] };
+  }
+
+  function normalizeCompare(str: string): string {
+    return str
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .replace(/[^a-z0-9\s]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  // Fast Song Title -> Author & Genre auto-lookup (in-memory cache + iTunes Catalog + Gemini fallback)
+  const titleLookupCache = new Map<
+    string,
+    { found: boolean; artist: string; genre: string; tags: string[] }
+  >();
+
+  app.post('/api/songs/lookup-title', async (req, res) => {
+    const rawTitle = typeof req.body?.title === 'string' ? req.body.title.trim().slice(0, 140) : '';
+    if (rawTitle.length < 3) {
+      res.status(400).json({ ok: false, error: 'Ingresa al menos 3 caracteres del título.' });
+      return;
+    }
+
+    const cacheKey = rawTitle.toLowerCase();
+    const cached = titleLookupCache.get(cacheKey);
+    if (cached) {
+      res.json({ ok: true, result: cached, cached: true });
+      return;
+    }
+
+    // 1. Primary fast catalog lookup: Apple iTunes Search API (real global music catalog)
+    try {
+      const itunesUrl = `https://itunes.apple.com/search?term=${encodeURIComponent(rawTitle)}&entity=song&limit=8&lang=es_es`;
+      const itunesRes = await fetch(itunesUrl, {
+        headers: { Accept: 'application/json', 'User-Agent': 'cmusic-catalog/1.0' },
+        signal: AbortSignal.timeout(5000),
+      });
+
+      if (itunesRes.ok) {
+        const itunesData = (await itunesRes.json()) as {
+          results?: Array<{
+            trackName?: string;
+            artistName?: string;
+            collectionName?: string;
+            primaryGenreName?: string;
+          }>;
+        };
+
+        const items = itunesData.results ?? [];
+        if (items.length > 0) {
+          const targetNorm = normalizeCompare(rawTitle);
+          // Pick the closest trackName match (exact > startsWith > includes > top popularity)
+          let best = items[0];
+          let bestScore = -1;
+          for (let i = 0; i < items.length; i++) {
+            const candidate = items[i];
+            if (!candidate.artistName) continue;
+            const trackNorm = normalizeCompare(candidate.trackName ?? '');
+            let score = Math.max(0, 10 - i);
+            if (trackNorm === targetNorm) score += 100;
+            else if (trackNorm.startsWith(targetNorm) || targetNorm.startsWith(trackNorm)) score += 60;
+            else if (trackNorm.includes(targetNorm)) score += 35;
+            if (score > bestScore) {
+              bestScore = score;
+              best = candidate;
+            }
+          }
+
+          if (best?.artistName) {
+            const mapped = best.primaryGenreName
+              ? mapItunesGenreToSpanish(best.primaryGenreName, best.collectionName ?? '')
+              : { genre: '', tags: [] as string[] };
+            const result = {
+              found: true,
+              artist: best.artistName.trim().slice(0, 100),
+              genre: mapped.genre.slice(0, 60),
+              tags: mapped.tags,
+            };
+
+            if (titleLookupCache.size >= 200) {
+              const oldestKey = titleLookupCache.keys().next().value;
+              if (oldestKey) titleLookupCache.delete(oldestKey);
+            }
+            titleLookupCache.set(cacheKey, result);
+            res.json({ ok: true, result });
+            return;
+          }
+        }
+      }
+    } catch (err) {
+      console.error('[lookup-title] iTunes lookup error:', err instanceof Error ? err.message : err);
+    }
+
+    // 2. Fallback: Gemini gemini-4-hydrogen (for hymns or songs not indexed in iTunes)
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey) {
+      res.json({ ok: true, result: { found: false, artist: '', genre: '', tags: [] } });
+      return;
+    }
+
+    try {
+      const ai = new GoogleGenAI({
+        apiKey,
+        httpOptions: {
+          headers: { 'User-Agent': 'aistudio-build' },
+        },
+      });
+
+      const response = await ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: `Identifica el autor/artista principal y el género musical en español de la canción titulada: "${rawTitle}".
+Prioriza canciones muy conocidas en el repertorio hispanohablante, cristiano/adoración y música latina/popular/clásica.
+Si el título corresponde claramente a una canción conocida, devuelve found=true con el artista principal y un género breve en español.
+Elige también 1 o 2 etiquetas coincidentes SOLO de: "Adoración", "Júbilo", "Ministración", "Santa Cena", "Bolero / Balada", "Pop / Rock", "Latino / Bailable", "Acústico", "Esperanza / Social".
+Si el texto no parece corresponder a ninguna canción reconocible, devuelve found=false con cadenas vacías.`,
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              found: { type: Type.BOOLEAN },
+              artist: { type: Type.STRING },
+              genre: { type: Type.STRING },
+              tags: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+              },
+            },
+            required: ['found', 'artist', 'genre', 'tags'],
+          },
+        },
+      });
+
+      const parsed = extractJsonObject(response.text ?? '');
+      if (!parsed || !parsed.found) {
+        res.json({ ok: true, result: { found: false, artist: '', genre: '', tags: [] } });
+        return;
+      }
+
+      const artist = typeof parsed.artist === 'string' ? parsed.artist.trim().slice(0, 100) : '';
+      const genre = typeof parsed.genre === 'string' ? parsed.genre.trim().slice(0, 60) : '';
+      const tags = Array.isArray(parsed.tags)
+        ? parsed.tags
+            .filter((t): t is string => typeof t === 'string' && ALLOWED_TAGS.has(t))
+            .slice(0, 2)
+        : [];
+
+      const result = {
+        found: Boolean(artist || genre),
+        artist,
+        genre,
+        tags,
+      };
+
+      if (result.found) {
+        if (titleLookupCache.size >= 200) {
+          const oldestKey = titleLookupCache.keys().next().value;
+          if (oldestKey) titleLookupCache.delete(oldestKey);
+        }
+        titleLookupCache.set(cacheKey, result);
+      }
+
+      res.json({ ok: true, result });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Error consultando metadatos del tema.';
+      console.error('[lookup-title] Gemini fallback error:', msg);
+      res.status(502).json({
+        ok: false,
+        error: 'No se pudo consultar automáticamente el autor y género en este momento.',
+      });
+    }
+  });
+
   app.post('/api/songs/analyze-link', async (req, res) => {
     const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
     const rawQuery = typeof req.body?.query === 'string' ? req.body.query.trim().slice(0, 200) : '';
@@ -397,6 +614,7 @@ Responde EXCLUSIVAMENTE con un objeto JSON válido sin texto adicional fuera del
   "reason": "",
   "title": "Nombre de la canción",
   "artist": "Artista",
+  "genre": "Género musical (ej. Adoración / Worship, Bolero, Pop / Rock, Salsa)",
   "originalKey": "G",
   "bpm": 84,
   "timeSignature": "4/4",
@@ -507,6 +725,7 @@ Responde EXCLUSIVAMENTE con un objeto JSON válido sin texto adicional fuera del
           reason: typeof parsed.reason === 'string' ? parsed.reason.trim() : '',
           title: typeof parsed.title === 'string' ? parsed.title.trim().slice(0, 120) : '',
           artist: typeof parsed.artist === 'string' ? parsed.artist.trim().slice(0, 120) : '',
+          genre: typeof parsed.genre === 'string' ? parsed.genre.trim().slice(0, 60) : '',
           originalKey,
           bpm,
           timeSignature,

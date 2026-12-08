@@ -104,6 +104,7 @@ export const SongsView: React.FC = () => {
         !q ||
         song.title.toLowerCase().includes(q) ||
         song.artist.toLowerCase().includes(q) ||
+        (song.genre?.toLowerCase().includes(q) ?? false) ||
         song.originalKey.toLowerCase().includes(q);
       return matchesProject && matchesTag && matchesQuery;
     });
@@ -276,6 +277,12 @@ export const SongsView: React.FC = () => {
 
             <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-400">
               <span>{selectedSong.artist}</span>
+              {selectedSong.genre && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="text-zinc-200 font-medium">{selectedSong.genre}</span>
+                </>
+              )}
               <span aria-hidden="true">·</span>
               <span className="font-mono text-amber-400 font-semibold">
                 Tono {selectedSong.originalKey}
@@ -652,12 +659,16 @@ export const SongsView: React.FC = () => {
                         >
                           {isCurrent ? 'Abierto en Estudio' : 'Abrir en Estudio DSP'}
                         </button>
-                        {canEditWorkspace && !track.isDemoSynth && (
+                        {canEditWorkspace && (
                           <button
                             type="button"
-                            onClick={() => removeSongAudioTrack(selectedSong.id, track.id)}
-                            className="flex h-8 w-8 items-center justify-center rounded-lg text-zinc-500 hover:bg-zinc-800 hover:text-red-400"
-                            title="Eliminar pista"
+                            onClick={() => {
+                              void removeSongAudioTrack(selectedSong.id, track.id);
+                              showMediaFeedback(`Audio "${track.name}" eliminado.`);
+                            }}
+                            className="flex h-8 w-8 items-center justify-center rounded-lg border border-zinc-800 bg-[#09090b] text-zinc-400 hover:border-red-500/50 hover:bg-red-950/30 hover:text-red-400 transition"
+                            title="Eliminar pista de audio"
+                            aria-label={`Eliminar ${track.name}`}
                           >
                             <Trash2 className="w-4 h-4" />
                           </button>
@@ -1176,7 +1187,8 @@ export const SongsView: React.FC = () => {
                       {song.title}
                     </p>
                     <p className="mt-0.5 truncate text-xs text-zinc-400">
-                      {song.artist} ·{' '}
+                      {song.artist}
+                      {song.genre ? ` · ${song.genre}` : ''} ·{' '}
                       <span className="text-blue-400">
                         {song.projects.length > 0
                           ? song.projects.map((p) => getProjectMeta(p, projects).shortName).join(' / ')
