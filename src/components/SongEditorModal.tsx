@@ -40,6 +40,10 @@ import {
   buildChartSectionsFromChordPro,
   buildStarterChartSections,
 } from '../utils/staffNotation';
+import {
+  fetchRealLyricsAndChords,
+  isPlaceholderOrEmptyChordPro,
+} from '../utils/lyricsChordsApi';
 import { StaffChartBuilder } from './StaffChartBuilder';
 
 export interface PendingSongResource {
@@ -119,11 +123,22 @@ export const SongEditorModal: React.FC<SongEditorModalProps> = ({
   const [genre, setGenre] = useState(initialSong?.genre ?? '');
   const [lookingUpTitle, setLookingUpTitle] = useState(false);
   const [autoFillBadge, setAutoFillBadge] = useState<string | null>(null);
+  const [fetchingChords, setFetchingChords] = useState(false);
+  const [chordsNotice, setChordsNotice] = useState<{
+    type: 'success' | 'info' | 'error';
+    message: string;
+    sourceUrl?: string;
+  } | null>(null);
   const lastAutoArtistRef = useRef<string>('');
   const lastAutoGenreRef = useRef<string>('');
+  const lastAutoChordProRef = useRef<string>('');
   const tagsTouchedRef = useRef<boolean>(Boolean(initialSong));
+  const keyTouchedRef = useRef<boolean>(Boolean(initialSong));
+  const bpmTouchedRef = useRef<boolean>(Boolean(initialSong));
+  const timeSigTouchedRef = useRef<boolean>(Boolean(initialSong));
   const lastQueriedTitleRef = useRef<string>(initialSong?.title?.trim().toLowerCase() ?? '');
   const lookupAbortRef = useRef<AbortController | null>(null);
+  const chordsAbortRef = useRef<AbortController | null>(null);
   const artistRef = useRef(artist);
   const genreRef = useRef(genre);
   artistRef.current = artist;
@@ -143,6 +158,10 @@ export const SongEditorModal: React.FC<SongEditorModalProps> = ({
   );
   const [tags, setTags] = useState<SongTag[]>(initialSong?.tags ?? ['Acústico']);
   const [chordPro, setChordPro] = useState(initialSong?.chordPro ?? DEFAULT_CHORDPRO);
+  const chordProRef = useRef(chordPro);
+  chordProRef.current = chordPro;
+  const originalKeyRef = useRef(originalKey);
+  originalKeyRef.current = originalKey;
   const [sourceUrl, setSourceUrl] = useState(initialSong?.sourceUrl ?? '');
   const [chartSections, setChartSections] = useState<ChartSection[]>(() => {
     if (initialSong?.chartSections && initialSong.chartSections.length > 0) {
@@ -268,6 +287,103 @@ export const SongEditorModal: React.FC<SongEditorModalProps> = ({
     return { genre: rawGenre, tags: [] };
   };
 
+  const runLyricsChordsLookup = useCallback(
+    async (rawTitle: string, rawArtist?: string, forceOverwrite = false) => {
+      const cleanTitle = rawTitle.trim();
+      if (cleanTitle.length < 2) return;
+
+      const canUpdateChordPro =
+        forceOverwrite ||
+        isPlaceholderOrEmptyChordPro(chordProRef.current) ||
+        chordProRef.current.trim() === lastAutoChordProRef.current;
+
+      if (!canUpdateChordPro) return;
+
+      chordsAbortRef.current?.abort();
+      const controller = new AbortController();
+      chordsAbortRef.current = controller;
+      setFetchingChords(true);
+      if (forceOverwrite) {
+        setChordsNotice(null);
+      }
+
+      try {
+        const result = await fetchRealLyricsAndChords(
+          cleanTitle,
+          rawArtist?.trim() || undefined,
+          controller.signal
+        );
+        if (controller.signal.aborted) return;
+
+        if (result.found && result.chordPro.trim()) {
+          const nextChordPro = result.chordPro.trim();
+          const stillAllowed =
+            forceOverwrite ||
+            isPlaceholderOrEmptyChordPro(chordProRef.current) ||
+            chordProRef.current.trim() === lastAutoChordProRef.current;
+
+          if (stillAllowed) {
+            setChordPro(nextChordPro);
+            lastAutoChordProRef.current = nextChordPro;
+
+            let resolvedKey = originalKeyRef.current;
+            if (
+              result.originalKey &&
+              ALL_MUSICAL_KEYS.includes(result.originalKey) &&
+              (forceOverwrite || !keyTouchedRef.current)
+            ) {
+              resolvedKey = result.originalKey;
+              setOriginalKey(result.originalKey);
+            }
+            if (result.bpm && (forceOverwrite || !bpmTouchedRef.current)) {
+              setBpm(result.bpm);
+            }
+            if (result.timeSignature && (forceOverwrite || !timeSigTouchedRef.current)) {
+              setTimeSignature(result.timeSignature);
+            }
+            if (result.artist && !artistRef.current.trim()) {
+              setArtist(result.artist);
+              lastAutoArtistRef.current = result.artist;
+            }
+
+            setChartSections(buildChartSectionsFromChordPro(nextChordPro, resolvedKey));
+
+            const sourceLabel = result.sourceName || 'Catálogo de acordes';
+            setChordsNotice({
+              type: result.hasChords ? 'success' : 'info',
+              message: result.hasChords
+                ? `Letra y acordes reales cargados (${sourceLabel}${
+                    result.originalKey ? ` · Tono ${result.originalKey}` : ''
+                  }).`
+                : `Letra real cargada (${sourceLabel}). No se hallaron acordes públicos; puedes agregarlos entre corchetes.`,
+              sourceUrl:
+                result.sourceUrl && isSafeHttpUrl(result.sourceUrl) ? result.sourceUrl : undefined,
+            });
+          }
+        } else if (forceOverwrite) {
+          setChordsNotice({
+            type: 'info',
+            message:
+              'No encontramos letra o acordes públicos para este título. Verifica el nombre y autor o escribe tu cifrado manualmente.',
+          });
+        }
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        if (forceOverwrite) {
+          setChordsNotice({
+            type: 'error',
+            message: 'No se pudo consultar la letra y acordes en este momento. Intenta nuevamente.',
+          });
+        }
+      } finally {
+        if (!controller.signal.aborted) {
+          setFetchingChords(false);
+        }
+      }
+    },
+    []
+  );
+
   const runTitleLookup = useCallback(
     async (rawTitle: string, forceOverwrite = false) => {
       const cleanTitle = rawTitle.trim();
@@ -277,6 +393,8 @@ export const SongEditorModal: React.FC<SongEditorModalProps> = ({
       const controller = new AbortController();
       lookupAbortRef.current = controller;
       setLookingUpTitle(true);
+
+      let resolvedArtist = artistRef.current.trim();
 
       try {
         let foundArtist = '';
@@ -337,6 +455,7 @@ export const SongEditorModal: React.FC<SongEditorModalProps> = ({
           if (foundArtist && canUpdateArtist) {
             setArtist(foundArtist);
             lastAutoArtistRef.current = foundArtist;
+            resolvedArtist = foundArtist;
           }
           if (foundGenre && canUpdateGenre) {
             setGenre(foundGenre);
@@ -357,8 +476,12 @@ export const SongEditorModal: React.FC<SongEditorModalProps> = ({
           setLookingUpTitle(false);
         }
       }
+
+      if (!controller.signal.aborted) {
+        void runLyricsChordsLookup(cleanTitle, resolvedArtist || undefined, forceOverwrite);
+      }
     },
-    []
+    [runLyricsChordsLookup]
   );
 
   // Automatic debounced lookup when the user types a song title
@@ -385,6 +508,7 @@ export const SongEditorModal: React.FC<SongEditorModalProps> = ({
   useEffect(() => {
     return () => {
       lookupAbortRef.current?.abort();
+      chordsAbortRef.current?.abort();
     };
   }, []);
 
@@ -858,7 +982,10 @@ export const SongEditorModal: React.FC<SongEditorModalProps> = ({
                     </label>
                     <select
                       value={originalKey}
-                      onChange={(e) => setOriginalKey(e.target.value)}
+                      onChange={(e) => {
+                        keyTouchedRef.current = true;
+                        setOriginalKey(e.target.value);
+                      }}
                       className="w-full h-10 rounded-lg border border-zinc-800 bg-[#09090b] px-3 font-mono text-sm text-white focus:border-blue-500 focus:outline-none"
                     >
                       {ALL_MUSICAL_KEYS.map((k) => (
@@ -878,7 +1005,10 @@ export const SongEditorModal: React.FC<SongEditorModalProps> = ({
                       min={40}
                       max={220}
                       value={bpm}
-                      onChange={(e) => setBpm(Number(e.target.value))}
+                      onChange={(e) => {
+                        bpmTouchedRef.current = true;
+                        setBpm(Number(e.target.value));
+                      }}
                       className="w-full h-10 rounded-lg border border-zinc-800 bg-[#09090b] px-3 font-mono text-sm tabular-nums text-white focus:border-blue-500 focus:outline-none"
                     />
                   </div>
@@ -887,7 +1017,10 @@ export const SongEditorModal: React.FC<SongEditorModalProps> = ({
                     <label className="block text-xs font-medium text-zinc-300 mb-1.5">Compás</label>
                     <select
                       value={timeSignature}
-                      onChange={(e) => setTimeSignature(e.target.value as TimeSignature)}
+                      onChange={(e) => {
+                        timeSigTouchedRef.current = true;
+                        setTimeSignature(e.target.value as TimeSignature);
+                      }}
                       className="w-full h-10 rounded-lg border border-zinc-800 bg-[#09090b] px-3 font-mono text-sm text-white focus:border-blue-500 focus:outline-none"
                     >
                       <option value="4/4">4/4</option>
@@ -923,25 +1056,88 @@ export const SongEditorModal: React.FC<SongEditorModalProps> = ({
                 </div>
 
                 {/* ChordPro Editor */}
-                <div>
-                  <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <label className="text-xs font-medium text-zinc-300">
                       Letra y Acordes (Formato ChordPro)
                     </label>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setChartSections(buildChartSectionsFromChordPro(chordPro, originalKey));
-                        setModalTab('staff');
-                      }}
-                      className="inline-flex items-center gap-1 text-xs font-medium text-blue-400 hover:text-blue-300"
-                    >
-                      <Music4 className="w-3.5 h-3.5" />
-                      <span>Generar hoja de pentagrama desde esta letra</span>
-                    </button>
+                    <div className="flex flex-wrap items-center gap-3">
+                      <button
+                        type="button"
+                        disabled={fetchingChords || title.trim().length < 2}
+                        onClick={() => void runLyricsChordsLookup(title, artist || undefined, true)}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-xs font-semibold text-amber-300 hover:bg-amber-500/20 transition disabled:opacity-40"
+                        title="Buscar letra real y acordes reales en la red"
+                      >
+                        {fetchingChords ? (
+                          <>
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            <span>Buscando letra y acordes...</span>
+                          </>
+                        ) : (
+                          <>
+                            <Sparkles className="w-3.5 h-3.5" />
+                            <span>Buscar letra y acordes reales</span>
+                          </>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setChartSections(buildChartSectionsFromChordPro(chordPro, originalKey));
+                          setModalTab('staff');
+                        }}
+                        className="inline-flex items-center gap-1 text-xs font-medium text-blue-400 hover:text-blue-300"
+                      >
+                        <Music4 className="w-3.5 h-3.5" />
+                        <span>Generar pentagrama</span>
+                      </button>
+                    </div>
                   </div>
+
+                  {fetchingChords && (
+                    <p className="flex items-center gap-1.5 text-[11px] text-blue-300">
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                      <span>
+                        Buscando letra oficial y acordes reales para &ldquo;{title.trim()}&rdquo;...
+                      </span>
+                    </p>
+                  )}
+
+                  {!fetchingChords && chordsNotice && (
+                    <div
+                      className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs ${
+                        chordsNotice.type === 'success'
+                          ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200'
+                          : chordsNotice.type === 'info'
+                            ? 'border-amber-500/40 bg-amber-500/10 text-amber-200'
+                            : 'border-red-500/40 bg-red-500/10 text-red-200'
+                      }`}
+                    >
+                      <span className="flex items-center gap-1.5">
+                        {chordsNotice.type === 'success' ? (
+                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                        ) : (
+                          <AlertCircle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                        )}
+                        <span>{chordsNotice.message}</span>
+                      </span>
+                      {chordsNotice.sourceUrl && (
+                        <a
+                          href={chordsNotice.sourceUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-300 hover:text-blue-200 underline underline-offset-2"
+                        >
+                          <span>Ver fuente</span>
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
+                      )}
+                    </div>
+                  )}
+
                   <textarea
-                    rows={8}
+                    rows={10}
                     value={chordPro}
                     onChange={(e) => setChordPro(e.target.value)}
                     className="w-full rounded-xl border border-zinc-800 bg-[#09090b] p-3.5 font-mono text-xs leading-relaxed text-zinc-100 focus:border-blue-500 focus:outline-none"

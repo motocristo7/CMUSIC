@@ -4,6 +4,11 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import {
+  FetchedLyricsChordsResult,
+  fetchChordsFromLaCuerda,
+  fetchRealLyricsFromLrclib,
+} from './src/server/lyricsChordsFetcher.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -551,6 +556,143 @@ Si el texto no parece corresponder a ninguna canción reconocible, devuelve foun
         error: 'No se pudo consultar automáticamente el autor y género en este momento.',
       });
     }
+  });
+
+  // Real Lyrics & Real Chords auto-fetcher (Tier 1: LaCuerda.net real chord sheets, Tier 2: Gemini Search, Tier 3: LRCLIB official lyrics)
+  const lyricsChordsCache = new Map<string, FetchedLyricsChordsResult>();
+
+  app.post('/api/songs/fetch-lyrics-chords', async (req, res) => {
+    const rawTitle = typeof req.body?.title === 'string' ? req.body.title.trim().slice(0, 140) : '';
+    const rawArtist = typeof req.body?.artist === 'string' ? req.body.artist.trim().slice(0, 120) : '';
+
+    if (rawTitle.length < 2) {
+      res.status(400).json({ ok: false, error: 'Ingresa el título de la canción para buscar su letra y acordes.' });
+      return;
+    }
+
+    const cacheKey = `${normalizeCompare(rawTitle)}::${normalizeCompare(rawArtist)}`;
+    const cached = lyricsChordsCache.get(cacheKey);
+    if (cached) {
+      res.json({ ok: true, result: cached, cached: true });
+      return;
+    }
+
+    const storeInCache = (result: FetchedLyricsChordsResult) => {
+      if (lyricsChordsCache.size >= 150) {
+        const oldestKey = lyricsChordsCache.keys().next().value;
+        if (oldestKey) lyricsChordsCache.delete(oldestKey);
+      }
+      lyricsChordsCache.set(cacheKey, result);
+    };
+
+    // Tier 1: Real verified guitar/piano chord sheets from LaCuerda.net (American notation converted + syllable alignment)
+    try {
+      const laCuerdaResult = await fetchChordsFromLaCuerda(rawTitle, rawArtist || undefined);
+      if (laCuerdaResult?.found && laCuerdaResult.hasChords) {
+        storeInCache(laCuerdaResult);
+        res.json({ ok: true, result: laCuerdaResult });
+        return;
+      }
+    } catch (err) {
+      console.error('[fetch-lyrics-chords] LaCuerda error:', err instanceof Error ? err.message : err);
+    }
+
+    // Tier 2: Gemini gemini-4-hydrogen with Google Search grounding (when GEMINI_API_KEY is available & active)
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (apiKey) {
+      try {
+        const ai = new GoogleGenAI({
+          apiKey,
+          httpOptions: {
+            headers: { 'User-Agent': 'aistudio-build' },
+          },
+        });
+
+        const response = await ai.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents: `Busca en la web la letra REAL y los acordes REALES en notación americana (C, D, Em7, G/B, etc.) de la canción:
+Título: "${rawTitle}"${rawArtist ? `\nArtista/Autor: "${rawArtist}"` : ''}
+
+Devuelve EXCLUSIVAMENTE un objeto JSON válido con esta estructura:
+{
+  "found": true,
+  "originalKey": "G",
+  "bpm": 84,
+  "timeSignature": "4/4",
+  "artist": "Artista real",
+  "chordPro": "[Intro]\\n[G]  [D]  [Em7]  [C]\\n\\n[Verso 1]\\n[G]Letra real con [D]acordes reales..."
+}
+Reglas estrictas:
+- Usa secciones claras entre corchetes ([Intro], [Verso 1], [Coro], [Puente], etc.).
+- Coloca los acordes reales en notación americana justo sobre la sílaba correspondiente entre corchetes, por ejemplo: [G]Tu fideli[Em7]dad es [C]grande.
+- Si NO encuentras la letra y acordes reales, devuelve {"found": false, "chordPro": ""}.`,
+          config: {
+            tools: [{ googleSearch: {} }],
+          },
+        });
+
+        const parsed = extractJsonObject(response.text ?? '');
+        if (parsed && parsed.found && typeof parsed.chordPro === 'string') {
+          const chordProText = parsed.chordPro.trim();
+          const chordMatches = chordProText.match(/\[[A-G][#b]?(?:m|min|maj|dim|aug|sus|add|\d|\/[A-G][#b]?)*\]/g);
+          if (chordProText.length > 40 && chordMatches && chordMatches.length >= 3) {
+            const rawBpm = Number(parsed.bpm);
+            const bpm =
+              Number.isFinite(rawBpm) && rawBpm >= 40 && rawBpm <= 220
+                ? Math.round(rawBpm)
+                : undefined;
+            const tsRaw = typeof parsed.timeSignature === 'string' ? parsed.timeSignature.trim() : '';
+            const timeSignature = ALLOWED_TIME_SIGS.has(tsRaw)
+              ? (tsRaw as '4/4' | '6/8' | '3/4' | '2/4')
+              : undefined;
+            const originalKey =
+              typeof parsed.originalKey === 'string' && parsed.originalKey.trim()
+                ? normalizeMusicalKey(parsed.originalKey)
+                : undefined;
+
+            const geminiResult: FetchedLyricsChordsResult = {
+              found: true,
+              hasChords: true,
+              chordPro: chordProText,
+              originalKey,
+              bpm,
+              timeSignature,
+              artist:
+                typeof parsed.artist === 'string' && parsed.artist.trim()
+                  ? parsed.artist.trim().slice(0, 100)
+                  : rawArtist || undefined,
+              sourceName: 'Búsqueda Web (Acordes reales)',
+            };
+            storeInCache(geminiResult);
+            res.json({ ok: true, result: geminiResult });
+            return;
+          }
+        }
+      } catch (err) {
+        console.error('[fetch-lyrics-chords] Gemini fallback error:', err instanceof Error ? err.message : err);
+      }
+    }
+
+    // Tier 3: Real official lyrics fallback via LRCLIB (when no chord sheet exists online)
+    try {
+      const lrcResult = await fetchRealLyricsFromLrclib(rawTitle, rawArtist || undefined);
+      if (lrcResult?.found) {
+        storeInCache(lrcResult);
+        res.json({ ok: true, result: lrcResult });
+        return;
+      }
+    } catch (err) {
+      console.error('[fetch-lyrics-chords] LRCLIB fallback error:', err instanceof Error ? err.message : err);
+    }
+
+    res.json({
+      ok: true,
+      result: {
+        found: false,
+        hasChords: false,
+        chordPro: '',
+      },
+    });
   });
 
   app.post('/api/songs/analyze-link', async (req, res) => {

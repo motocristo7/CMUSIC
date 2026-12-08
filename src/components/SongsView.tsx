@@ -1,5 +1,6 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
   ArrowLeft,
   Camera,
   CheckCircle2,
@@ -16,6 +17,7 @@ import {
   Play,
   Plus,
   Search,
+  Sparkles,
   Trash2,
   Upload,
   X,
@@ -23,9 +25,19 @@ import {
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { getProjectMeta, Song, SONG_TAGS, SongAudioTrack, SongTag } from '../types';
-import { isSafeHttpUrl, semitonesBetweenKeys, shouldUseFlats, transposeChordPro } from '../utils/chords';
+import {
+  ALL_MUSICAL_KEYS,
+  isSafeHttpUrl,
+  semitonesBetweenKeys,
+  shouldUseFlats,
+  transposeChordPro,
+} from '../utils/chords';
 import { detectAudioPlatform } from '../utils/mediaLinks';
 import { buildChartSectionsFromChordPro } from '../utils/staffNotation';
+import {
+  fetchRealLyricsAndChords,
+  isPlaceholderOrEmptyChordPro,
+} from '../utils/lyricsChordsApi';
 import { ChordSheetViewer } from './ChordSheetViewer';
 import { PendingSongResource, SongEditorModal } from './SongEditorModal';
 import { StaffChartBuilder } from './StaffChartBuilder';
@@ -79,11 +91,20 @@ export const SongsView: React.FC = () => {
   const [uploadingAtt, setUploadingAtt] = useState(false);
   const [downloadingTrackId, setDownloadingTrackId] = useState<string | null>(null);
   const [downloadTrackPct, setDownloadTrackPct] = useState(0);
+  const [fetchingSongChords, setFetchingSongChords] = useState(false);
+  const [songChordsNotice, setSongChordsNotice] = useState<{
+    songId: string;
+    type: 'success' | 'info' | 'error';
+    message: string;
+    sourceUrl?: string;
+  } | null>(null);
 
   const audioFileRef = useRef<HTMLInputElement | null>(null);
   const docFileRef = useRef<HTMLInputElement | null>(null);
   const pdfOnlyRef = useRef<HTMLInputElement | null>(null);
   const cameraPhotoRef = useRef<HTMLInputElement | null>(null);
+  const autoFetchedSongsRef = useRef<Set<string>>(new Set());
+  const chordsAbortRef = useRef<AbortController | null>(null);
 
   const showMediaFeedback = (msg: string) => {
     setMediaToast(msg);
@@ -94,6 +115,101 @@ export const SongsView: React.FC = () => {
     () => songs.find((s) => s.id === selectedSongId) ?? null,
     [songs, selectedSongId]
   );
+
+  const handleFetchRealLyricsChords = useCallback(
+    async (song: Song, isAuto = false) => {
+      if (!song.title.trim()) return;
+      chordsAbortRef.current?.abort();
+      const controller = new AbortController();
+      chordsAbortRef.current = controller;
+      setFetchingSongChords(true);
+      if (!isAuto) {
+        setSongChordsNotice(null);
+      }
+
+      try {
+        const cleanArtist =
+          song.artist && song.artist.toLowerCase() !== 'autor desconocido'
+            ? song.artist
+            : undefined;
+        const result = await fetchRealLyricsAndChords(
+          song.title,
+          cleanArtist,
+          controller.signal
+        );
+        if (controller.signal.aborted) return;
+
+        if (result.found && result.chordPro.trim()) {
+          const nextChordPro = result.chordPro.trim();
+          const nextKey =
+            result.originalKey && ALL_MUSICAL_KEYS.includes(result.originalKey)
+              ? result.originalKey
+              : song.originalKey;
+
+          updateSong(song.id, {
+            chordPro: nextChordPro,
+            originalKey: nextKey,
+            ...(result.bpm ? { bpm: result.bpm } : {}),
+            ...(result.timeSignature ? { timeSignature: result.timeSignature } : {}),
+            ...(result.artist && (!song.artist || song.artist === 'Autor desconocido')
+              ? { artist: result.artist }
+              : {}),
+            chartSections: buildChartSectionsFromChordPro(nextChordPro, nextKey),
+          });
+
+          const sourceLabel = result.sourceName || 'Catálogo de acordes';
+          setSongChordsNotice({
+            songId: song.id,
+            type: result.hasChords ? 'success' : 'info',
+            message: result.hasChords
+              ? `Letra y acordes reales cargados (${sourceLabel}${
+                  result.originalKey ? ` · Tono ${result.originalKey}` : ''
+                }).`
+              : `Letra oficial cargada (${sourceLabel}). No se encontraron acordes públicos para este tema.`,
+            sourceUrl:
+              result.sourceUrl && isSafeHttpUrl(result.sourceUrl) ? result.sourceUrl : undefined,
+          });
+        } else if (!isAuto) {
+          setSongChordsNotice({
+            songId: song.id,
+            type: 'info',
+            message:
+              'No encontramos acordes públicos en línea para este tema. Puedes editar la letra y acordes manualmente.',
+          });
+        }
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        if (!isAuto) {
+          setSongChordsNotice({
+            songId: song.id,
+            type: 'error',
+            message: 'No se pudo consultar la letra y acordes en este momento. Intenta de nuevo.',
+          });
+        }
+      } finally {
+        if (!controller.signal.aborted) {
+          setFetchingSongChords(false);
+        }
+      }
+    },
+    [updateSong]
+  );
+
+  // Automatically fetch real lyrics & chords when opening a song whose sheet is still placeholder/empty
+  useEffect(() => {
+    if (!selectedSong || !canEditWorkspace || detailTab !== 'chords') return;
+    if (!isPlaceholderOrEmptyChordPro(selectedSong.chordPro)) return;
+    if (autoFetchedSongsRef.current.has(selectedSong.id)) return;
+
+    autoFetchedSongsRef.current.add(selectedSong.id);
+    void handleFetchRealLyricsChords(selectedSong, true);
+  }, [selectedSong, canEditWorkspace, detailTab, handleFetchRealLyricsChords]);
+
+  useEffect(() => {
+    return () => {
+      chordsAbortRef.current?.abort();
+    };
+  }, []);
 
   const filteredSongs = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -512,10 +628,89 @@ export const SongsView: React.FC = () => {
 
         {/* Tab 1: ChordPro Viewer */}
         {detailTab === 'chords' && (
-          <ChordSheetViewer
-            chordPro={selectedSong.chordPro}
-            originalKey={selectedSong.originalKey}
-          />
+          <div className="space-y-3">
+            {canEditWorkspace && (
+              <div className="rounded-xl border border-zinc-800/90 bg-[#141418] px-4 py-3 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2.5">
+                  <div className="min-w-0">
+                    <p className="text-xs font-semibold text-zinc-200">
+                      Búsqueda automática de letra y acordes reales
+                    </p>
+                    <p className="text-[11px] text-zinc-400">
+                      {fetchingSongChords
+                        ? `Buscando letra oficial y acordes reales para "${selectedSong.title}"...`
+                        : 'Busca o actualiza la letra y el cifrado armónico real de esta canción en un clic.'}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={fetchingSongChords}
+                    onClick={() => void handleFetchRealLyricsChords(selectedSong, false)}
+                    className="flex h-9 items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 px-3.5 text-xs font-semibold text-amber-200 hover:bg-amber-500/25 transition disabled:opacity-50 whitespace-nowrap"
+                  >
+                    {fetchingSongChords ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <span>Buscando acordes...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Sparkles className="w-3.5 h-3.5 text-amber-400" />
+                        <span>Buscar letra y acordes reales</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+
+                {songChordsNotice && songChordsNotice.songId === selectedSong.id && (
+                  <div
+                    className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs ${
+                      songChordsNotice.type === 'success'
+                        ? 'border-emerald-500/40 bg-emerald-950/35 text-emerald-200'
+                        : songChordsNotice.type === 'info'
+                          ? 'border-amber-500/40 bg-amber-950/30 text-amber-200'
+                          : 'border-red-500/40 bg-red-950/30 text-red-200'
+                    }`}
+                  >
+                    <span className="flex items-center gap-1.5">
+                      {songChordsNotice.type === 'success' ? (
+                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                      ) : (
+                        <AlertCircle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                      )}
+                      <span>{songChordsNotice.message}</span>
+                    </span>
+                    <div className="flex items-center gap-2">
+                      {songChordsNotice.sourceUrl && (
+                        <a
+                          href={songChordsNotice.sourceUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-300 hover:text-blue-200 underline underline-offset-2"
+                        >
+                          <span>Ver fuente</span>
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setSongChordsNotice(null)}
+                        className="text-zinc-400 hover:text-white"
+                        aria-label="Cerrar aviso"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            <ChordSheetViewer
+              chordPro={selectedSong.chordPro}
+              originalKey={selectedSong.originalKey}
+            />
+          </div>
         )}
 
         {/* Tab 2: Musical Staff / Lead Sheet Builder */}
