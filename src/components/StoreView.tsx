@@ -4,7 +4,10 @@ import {
   BadgeCheck,
   Camera,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Clock,
+  Images,
   Lock,
   LogIn,
   Music2,
@@ -16,6 +19,7 @@ import {
   ShieldCheck,
   ShoppingBag,
   ShoppingCart,
+  Star,
   Trash2,
   Unlock,
   Upload,
@@ -42,39 +46,108 @@ import {
   validateStorePhoto,
 } from '../utils/photoValidation';
 
+const MAX_STORE_PHOTOS = 6;
+
+interface StorePhotoRef {
+  url?: string;
+  storageId?: string;
+}
+
+interface PendingStorePhoto {
+  id: string;
+  file: File;
+  validation: StorePhotoValidationResult;
+}
+
+function getItemPhotoRefs(item: StoreItem): StorePhotoRef[] {
+  const refs: StorePhotoRef[] = [];
+  if (item.photoUrls && item.photoUrls.length > 0) {
+    for (const url of item.photoUrls) {
+      if (url) refs.push({ url });
+    }
+  } else if (item.photoUrl) {
+    refs.push({ url: item.photoUrl });
+  }
+
+  if (item.photoStorageIds && item.photoStorageIds.length > 0) {
+    for (const storageId of item.photoStorageIds) {
+      if (storageId) refs.push({ storageId });
+    }
+  } else if (item.photoStorageId) {
+    refs.push({ storageId: item.photoStorageId });
+  }
+
+  return refs;
+}
+
+function useResolvedStorePhotos(item: StoreItem): string[] {
+  const refsKey = useMemo(() => {
+    const urls = item.photoUrls?.join('|') ?? item.photoUrl ?? '';
+    const ids = item.photoStorageIds?.join('|') ?? item.photoStorageId ?? '';
+    return `${urls}::${ids}`;
+  }, [item.photoUrl, item.photoUrls, item.photoStorageId, item.photoStorageIds]);
+
+  const [resolvedUrls, setResolvedUrls] = useState<string[]>([]);
+
+  useEffect(() => {
+    const refs = getItemPhotoRefs(item);
+    if (refs.length === 0) {
+      setResolvedUrls([]);
+      return;
+    }
+
+    let active = true;
+    const createdObjectUrls: string[] = [];
+
+    Promise.all(
+      refs.map(async (ref) => {
+        if (ref.url) return ref.url;
+        if (ref.storageId) {
+          const blob = await getFileBlob(ref.storageId);
+          if (blob) {
+            const objUrl = URL.createObjectURL(blob);
+            createdObjectUrls.push(objUrl);
+            return objUrl;
+          }
+        }
+        return null;
+      })
+    ).then((urls) => {
+      if (!active) {
+        createdObjectUrls.forEach((u) => URL.revokeObjectURL(u));
+        return;
+      }
+      setResolvedUrls(urls.filter((u): u is string => Boolean(u)));
+    });
+
+    return () => {
+      active = false;
+      createdObjectUrls.forEach((u) => URL.revokeObjectURL(u));
+    };
+  }, [refsKey]);
+
+  return resolvedUrls;
+}
+
 /**
- * Resolves either a static product photo URL or an IndexedDB Blob photo
- * cleanly on a crisp pure-white studio frame.
+ * Resolves single or multiple product photos cleanly on a crisp pure-white studio frame,
+ * with inline prev/next switching when the item has multiple angles.
  */
 const StoreProductImage: React.FC<{
   item: StoreItem;
   onClick?: () => void;
   className?: string;
-}> = ({ item, onClick, className = '' }) => {
-  const [src, setSrc] = useState<string | null>(item.photoUrl ?? null);
+  showCarouselControls?: boolean;
+}> = ({ item, onClick, className = '', showCarouselControls = false }) => {
+  const photos = useResolvedStorePhotos(item);
+  const [activeIdx, setActiveIdx] = useState(0);
 
   useEffect(() => {
-    if (item.photoUrl) {
-      setSrc(item.photoUrl);
-      return;
-    }
-    if (!item.photoStorageId) {
-      setSrc(null);
-      return;
-    }
-    let active = true;
-    let objectUrl: string | null = null;
-    getFileBlob(item.photoStorageId).then((blob) => {
-      if (blob && active) {
-        objectUrl = URL.createObjectURL(blob);
-        setSrc(objectUrl);
-      }
-    });
-    return () => {
-      active = false;
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
-    };
-  }, [item.photoUrl, item.photoStorageId]);
+    setActiveIdx(0);
+  }, [item.id, photos.length]);
+
+  const safeIdx = photos.length > 0 ? activeIdx % photos.length : 0;
+  const src = photos[safeIdx] ?? null;
 
   return (
     <div
@@ -91,6 +164,136 @@ const StoreProductImage: React.FC<{
         />
       ) : (
         <ShoppingBag className="h-10 w-10 text-zinc-300" />
+      )}
+
+      {showCarouselControls && photos.length > 1 && (
+        <>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              setActiveIdx((prev) => (prev - 1 + photos.length) % photos.length);
+            }}
+            className="absolute left-2 top-1/2 -translate-y-1/2 flex h-7 w-7 items-center justify-center rounded-full bg-zinc-950/75 text-white opacity-90 hover:bg-zinc-950 transition"
+            aria-label="Foto anterior"
+          >
+            <ChevronLeft className="h-4 w-4" />
+          </button>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              setActiveIdx((prev) => (prev + 1) % photos.length);
+            }}
+            className="absolute right-2 top-1/2 -translate-y-1/2 flex h-7 w-7 items-center justify-center rounded-full bg-zinc-950/75 text-white opacity-90 hover:bg-zinc-950 transition"
+            aria-label="Siguiente foto"
+          >
+            <ChevronRight className="h-4 w-4" />
+          </button>
+          <span className="absolute bottom-2.5 right-2.5 inline-flex items-center gap-1 rounded-md bg-zinc-950/80 px-2 py-0.5 font-mono text-[10px] font-semibold text-white backdrop-blur-sm">
+            <Images className="h-3 w-3 text-blue-300" />
+            <span>
+              {safeIdx + 1}/{photos.length}
+            </span>
+          </span>
+        </>
+      )}
+    </div>
+  );
+};
+
+/**
+ * Interactive multi-photo gallery for the Product Detail Modal.
+ */
+const StoreProductGallery: React.FC<{
+  item: StoreItem;
+  onZoomPhoto: (photoRef: StorePhotoRef, index: number) => void;
+}> = ({ item, onZoomPhoto }) => {
+  const photos = useResolvedStorePhotos(item);
+  const photoRefs = useMemo(() => getItemPhotoRefs(item), [item]);
+  const [activeIdx, setActiveIdx] = useState(0);
+
+  useEffect(() => {
+    setActiveIdx(0);
+  }, [item.id]);
+
+  const safeIdx = photos.length > 0 ? Math.min(activeIdx, photos.length - 1) : 0;
+  const activeSrc = photos[safeIdx] ?? null;
+
+  return (
+    <div className="flex flex-col bg-[#121216]">
+      <div
+        onClick={() => {
+          const ref = photoRefs[safeIdx];
+          if (ref && (ref.url || ref.storageId)) {
+            onZoomPhoto(ref, safeIdx);
+          }
+        }}
+        className="relative aspect-square w-full overflow-hidden bg-white flex items-center justify-center p-4 cursor-zoom-in"
+      >
+        {activeSrc ? (
+          <img
+            src={activeSrc}
+            alt={`${item.title} — Foto ${safeIdx + 1}`}
+            className="h-full w-full object-contain"
+          />
+        ) : (
+          <ShoppingBag className="h-12 w-12 text-zinc-300" />
+        )}
+
+        {photos.length > 1 && (
+          <>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setActiveIdx((prev) => (prev - 1 + photos.length) % photos.length);
+              }}
+              className="absolute left-3 top-1/2 -translate-y-1/2 flex h-9 w-9 items-center justify-center rounded-full bg-zinc-950/80 text-white hover:bg-zinc-950 transition shadow"
+              aria-label="Foto anterior"
+            >
+              <ChevronLeft className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setActiveIdx((prev) => (prev + 1) % photos.length);
+              }}
+              className="absolute right-3 top-1/2 -translate-y-1/2 flex h-9 w-9 items-center justify-center rounded-full bg-zinc-950/80 text-white hover:bg-zinc-950 transition shadow"
+              aria-label="Siguiente foto"
+            >
+              <ChevronRight className="h-4 w-4" />
+            </button>
+            <span className="absolute bottom-3 right-3 rounded-md bg-zinc-950/80 px-2.5 py-1 font-mono text-[11px] font-semibold text-white">
+              {safeIdx + 1} / {photos.length}
+            </span>
+          </>
+        )}
+      </div>
+
+      {photos.length > 1 && (
+        <div className="flex items-center gap-2 overflow-x-auto border-t border-zinc-800 bg-[#121216] p-3">
+          {photos.map((src, idx) => (
+            <button
+              key={idx}
+              type="button"
+              onClick={() => setActiveIdx(idx)}
+              className={`relative h-14 w-14 shrink-0 overflow-hidden rounded-lg border-2 bg-white p-1 transition ${
+                idx === safeIdx
+                  ? 'border-blue-500 ring-2 ring-blue-500/30'
+                  : 'border-zinc-700 opacity-75 hover:opacity-100'
+              }`}
+              aria-label={`Ver foto ${idx + 1}`}
+            >
+              <img
+                src={src}
+                alt={`Miniatura ${idx + 1}`}
+                className="h-full w-full object-contain"
+              />
+            </button>
+          ))}
+        </div>
       )}
     </div>
   );
@@ -146,19 +349,21 @@ export const StoreView: React.FC = () => {
     useState<NonNullable<CommissionRecord['paymentMethod']>>('Pago Móvil');
   const [payRef, setPayRef] = useState('');
 
-  // Publish Form states
+  // Publish Form states (multi-photo support up to 6 verified photos)
   const [pubTitle, setPubTitle] = useState('');
   const [pubCategory, setPubCategory] = useState<StoreCategory>('Instrumentos');
   const [pubCondition, setPubCondition] = useState<StoreItemCondition>('Usado — Como nuevo');
   const [pubPriceUsd, setPubPriceUsd] = useState('');
   const [pubContact, setPubContact] = useState('');
   const [pubDescription, setPubDescription] = useState('');
-  const [pubPhotoFile, setPubPhotoFile] = useState<File | null>(null);
-  const [photoValidation, setPhotoValidation] = useState<StorePhotoValidationResult | null>(null);
+  const [pubPhotos, setPubPhotos] = useState<PendingStorePhoto[]>([]);
+  const [inspectedPhotoId, setInspectedPhotoId] = useState<string | null>(null);
   const [validatingPhoto, setValidatingPhoto] = useState(false);
   const [pubError, setPubError] = useState<string | null>(null);
   const [publishing, setPublishing] = useState(false);
   const photoInputRef = useRef<HTMLInputElement | null>(null);
+  const pubPhotosRef = useRef<PendingStorePhoto[]>([]);
+  pubPhotosRef.current = pubPhotos;
 
   const mySellerState = useMemo(
     () =>
@@ -168,14 +373,12 @@ export const StoreView: React.FC = () => {
     [currentUser, commissions, nowMs]
   );
 
-  // Clean up object URL when closing or replacing preview
+  // Clean up object URLs on unmount
   useEffect(() => {
     return () => {
-      if (photoValidation?.previewUrl) {
-        URL.revokeObjectURL(photoValidation.previewUrl);
-      }
+      pubPhotosRef.current.forEach((p) => URL.revokeObjectURL(p.validation.previewUrl));
     };
-  }, [photoValidation]);
+  }, []);
 
   const availableItems = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -226,26 +429,76 @@ export const StoreView: React.FC = () => {
     };
   }, [commissions, nowMs]);
 
-  const handlePhotoSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    setPubError(null);
+  const handlePhotosSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const selectedFiles = Array.from(e.target.files ?? []);
+    if (selectedFiles.length === 0) return;
+
+    const remainingSlots = MAX_STORE_PHOTOS - pubPhotos.length;
+    if (remainingSlots <= 0) {
+      setPubError(`Puedes subir un máximo de ${MAX_STORE_PHOTOS} fotografías por artículo.`);
+      e.target.value = '';
+      return;
+    }
+
+    const filesToProcess = selectedFiles.slice(0, remainingSlots);
+    if (selectedFiles.length > remainingSlots) {
+      setPubError(
+        `Solo se agregaron ${remainingSlots} foto(s) porque el máximo permitido es ${MAX_STORE_PHOTOS} fotos por artículo.`
+      );
+    } else {
+      setPubError(null);
+    }
+
     setValidatingPhoto(true);
     try {
-      if (photoValidation?.previewUrl) {
-        URL.revokeObjectURL(photoValidation.previewUrl);
+      const added: PendingStorePhoto[] = [];
+      for (let i = 0; i < filesToProcess.length; i++) {
+        const file = filesToProcess[i];
+        try {
+          const validation = await validateStorePhoto(file);
+          added.push({
+            id: `pending-photo-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`,
+            file,
+            validation,
+          });
+        } catch {
+          setPubError(`No se pudo analizar la fotografía "${file.name}".`);
+        }
       }
-      const result = await validateStorePhoto(file);
-      setPhotoValidation(result);
-      setPubPhotoFile(result.valid ? file : null);
-    } catch {
-      setPubError('No se pudo analizar la fotografía seleccionada.');
-      setPhotoValidation(null);
-      setPubPhotoFile(null);
+
+      if (added.length > 0) {
+        setPubPhotos((prev) => [...prev, ...added]);
+        const firstInvalid = added.find((p) => !p.validation.valid);
+        setInspectedPhotoId((firstInvalid ?? added[added.length - 1]).id);
+      }
     } finally {
       setValidatingPhoto(false);
       e.target.value = '';
     }
+  };
+
+  const handleRemovePendingPhoto = (photoId: string) => {
+    setPubPhotos((prev) => {
+      const target = prev.find((p) => p.id === photoId);
+      if (target) URL.revokeObjectURL(target.validation.previewUrl);
+      const next = prev.filter((p) => p.id !== photoId);
+      if (inspectedPhotoId === photoId) {
+        setInspectedPhotoId(next[0]?.id ?? null);
+      }
+      return next;
+    });
+    setPubError(null);
+  };
+
+  const handleSetCoverPhoto = (photoId: string) => {
+    setPubPhotos((prev) => {
+      const idx = prev.findIndex((p) => p.id === photoId);
+      if (idx <= 0) return prev;
+      const copy = [...prev];
+      const [chosen] = copy.splice(idx, 1);
+      return [chosen, ...copy];
+    });
+    setInspectedPhotoId(photoId);
   };
 
   const resetPublishForm = () => {
@@ -255,13 +508,21 @@ export const StoreView: React.FC = () => {
     setPubPriceUsd('');
     setPubContact(currentUser?.phone || currentUser?.email || '');
     setPubDescription('');
-    setPubPhotoFile(null);
-    if (photoValidation?.previewUrl) {
-      URL.revokeObjectURL(photoValidation.previewUrl);
-    }
-    setPhotoValidation(null);
+    pubPhotos.forEach((p) => URL.revokeObjectURL(p.validation.previewUrl));
+    setPubPhotos([]);
+    setInspectedPhotoId(null);
     setPubError(null);
   };
+
+  const validPubPhotos = useMemo(
+    () => pubPhotos.filter((p) => p.validation.valid),
+    [pubPhotos]
+  );
+  const invalidPubPhotosCount = pubPhotos.length - validPubPhotos.length;
+  const inspectedPhoto = useMemo(
+    () => pubPhotos.find((p) => p.id === inspectedPhotoId) ?? pubPhotos[0] ?? null,
+    [pubPhotos, inspectedPhotoId]
+  );
 
   const handlePublishSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -276,12 +537,23 @@ export const StoreView: React.FC = () => {
       setPubError('Ingresa un precio válido en dólares (mínimo $1).');
       return;
     }
-    if (!pubPhotoFile || !photoValidation?.valid) {
+    if (pubPhotos.length === 0) {
       setPubError(
-        'Debes subir una fotografía que apruebe todas las condiciones (incluyendo fondo blanco).'
+        'Debes subir al menos una fotografía con fondo blanco que apruebe todas las condiciones.'
       );
       return;
     }
+    if (invalidPubPhotosCount > 0) {
+      setPubError(
+        `Tienes ${invalidPubPhotosCount} foto(s) que no cumplen los requisitos (fondo blanco). Quítalas o reemplázalas antes de publicar.`
+      );
+      return;
+    }
+
+    const avgWhiteBgScore = Math.round(
+      validPubPhotos.reduce((sum, p) => sum + p.validation.whiteBorderPct, 0) /
+        validPubPhotos.length
+    );
 
     setPublishing(true);
     try {
@@ -292,8 +564,8 @@ export const StoreView: React.FC = () => {
         condition: pubCondition,
         category: pubCategory,
         sellerContact: pubContact.trim() || currentUser?.email || 'Contacto en CMUSIC',
-        whiteBgScore: photoValidation.whiteBorderPct,
-        photoFile: pubPhotoFile,
+        whiteBgScore: avgWhiteBgScore,
+        photoFiles: validPubPhotos.map((p) => p.file),
       });
 
       if (!res.ok) {
@@ -301,10 +573,15 @@ export const StoreView: React.FC = () => {
         return;
       }
 
+      const uploadedCount = validPubPhotos.length;
       resetPublishForm();
       setShowPublishModal(false);
       setSubTab('catalog');
-      setPurchaseToast('¡Artículo publicado en Tienda CMUSIC con foto verificada!');
+      setPurchaseToast(
+        uploadedCount > 1
+          ? `¡Artículo publicado en Tienda CMUSIC con ${uploadedCount} fotos verificadas!`
+          : '¡Artículo publicado en Tienda CMUSIC con foto verificada!'
+      );
       window.setTimeout(() => setPurchaseToast(null), 4000);
     } finally {
       setPublishing(false);
@@ -779,6 +1056,7 @@ export const StoreView: React.FC = () => {
                     <div className="relative">
                       <StoreProductImage
                         item={item}
+                        showCarouselControls={true}
                         onClick={() => setSelectedItem(item)}
                       />
                       <span className="absolute top-2.5 left-2.5 rounded-md bg-zinc-950/85 px-2 py-0.5 text-[10px] font-semibold text-zinc-100 backdrop-blur-sm">
@@ -1205,19 +1483,17 @@ export const StoreView: React.FC = () => {
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-2 overflow-y-auto">
-              <StoreProductImage
+              <StoreProductGallery
                 item={selectedItem}
-                onClick={() => {
-                  if (selectedItem.photoUrl || selectedItem.photoStorageId) {
-                    openAttachment({
-                      id: `store-zoom-${selectedItem.id}`,
-                      name: selectedItem.title,
-                      type: 'image',
-                      url: selectedItem.photoUrl,
-                      storageId: selectedItem.photoStorageId,
-                      addedAt: selectedItem.createdAt,
-                    });
-                  }
+                onZoomPhoto={(photoRef, index) => {
+                  openAttachment({
+                    id: `store-zoom-${selectedItem.id}-${index}`,
+                    name: `${selectedItem.title} (Foto ${index + 1})`,
+                    type: 'image',
+                    url: photoRef.url,
+                    storageId: photoRef.storageId,
+                    addedAt: selectedItem.createdAt,
+                  });
                 }}
               />
 
@@ -1329,76 +1605,186 @@ export const StoreView: React.FC = () => {
             </div>
 
             <form onSubmit={handlePublishSubmit} className="flex-1 overflow-y-auto p-5 space-y-4">
-              {/* Photo Upload + Real White-Background Pixel Verification */}
-              <div className="rounded-xl border border-zinc-800 bg-[#09090b] p-4 space-y-3">
+              {/* Multi-Photo Upload (up to 6 photos) + Real White-Background Pixel Verification */}
+              <div className="rounded-xl border border-zinc-800 bg-[#09090b] p-4 space-y-3.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <p className="text-xs font-semibold text-white">
-                      Fotografía del producto (Fondo blanco obligatorio)
+                      Fotografías del producto ({pubPhotos.length}/{MAX_STORE_PHOTOS} · Fondo blanco obligatorio)
                     </p>
                     <p className="text-[11px] text-zinc-400">
-                      El sistema analiza automáticamente el contorno para mantener la tienda limpia y ordenada.
+                      Sube hasta {MAX_STORE_PHOTOS} fotos desde distintos ángulos. Todas se verifican automáticamente.
                     </p>
                   </div>
                   <input
                     ref={photoInputRef}
                     type="file"
                     accept="image/jpeg,image/png,image/webp"
-                    onChange={handlePhotoSelected}
+                    multiple
+                    onChange={handlePhotosSelected}
                     className="hidden"
                   />
                   <button
                     type="button"
-                    disabled={validatingPhoto}
+                    disabled={validatingPhoto || pubPhotos.length >= MAX_STORE_PHOTOS}
                     onClick={() => photoInputRef.current?.click()}
-                    className="flex h-9 items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 text-xs font-semibold text-white hover:bg-blue-500 transition disabled:opacity-50"
+                    className="flex h-9 items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 text-xs font-semibold text-white hover:bg-blue-500 transition disabled:opacity-45"
                   >
                     <Upload className="w-3.5 h-3.5" />
                     <span>
                       {validatingPhoto
-                        ? 'Verificando foto...'
-                        : photoValidation
-                          ? 'Cambiar foto'
-                          : 'Subir foto'}
+                        ? 'Verificando fotos...'
+                        : pubPhotos.length === 0
+                          ? 'Subir fotos'
+                          : pubPhotos.length >= MAX_STORE_PHOTOS
+                            ? `Máximo (${MAX_STORE_PHOTOS})`
+                            : 'Agregar más fotos'}
                     </span>
                   </button>
                 </div>
 
-                {photoValidation ? (
-                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-12 pt-1">
-                    <div className="sm:col-span-4 aspect-square overflow-hidden rounded-xl border border-zinc-800 bg-white p-2 flex items-center justify-center">
-                      <img
-                        src={photoValidation.previewUrl}
-                        alt="Vista previa"
-                        className="h-full w-full object-contain"
-                      />
-                    </div>
-                    <div className="sm:col-span-8 space-y-2">
-                      {photoValidation.checks.map((chk) => (
-                        <div
-                          key={chk.id}
-                          className={`flex items-start gap-2 rounded-lg border px-3 py-2 text-xs ${
-                            chk.passed
-                              ? 'border-emerald-500/30 bg-emerald-950/20 text-emerald-200'
-                              : 'border-red-500/40 bg-red-950/25 text-red-200'
-                          }`}
-                        >
-                          {chk.passed ? (
-                            <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
-                          ) : (
-                            <XCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
-                          )}
-                          <div>
-                            <p className="font-medium">{chk.label}</p>
-                            <p className="text-[11px] opacity-80">{chk.detail}</p>
+                {pubPhotos.length > 0 ? (
+                  <div className="space-y-3 pt-1">
+                    {/* Thumbnails Grid */}
+                    <div className="grid grid-cols-3 sm:grid-cols-6 gap-2.5">
+                      {pubPhotos.map((photo, idx) => {
+                        const isSelected = inspectedPhoto?.id === photo.id;
+                        const isCover = idx === 0;
+                        return (
+                          <div
+                            key={photo.id}
+                            onClick={() => setInspectedPhotoId(photo.id)}
+                            className={`group relative aspect-square cursor-pointer overflow-hidden rounded-xl border-2 bg-white p-1.5 transition ${
+                              !photo.validation.valid
+                                ? isSelected
+                                  ? 'border-red-500 ring-2 ring-red-500/30'
+                                  : 'border-red-500/70'
+                                : isSelected
+                                  ? 'border-blue-500 ring-2 ring-blue-500/30'
+                                  : 'border-zinc-700 hover:border-zinc-500'
+                            }`}
+                          >
+                            <img
+                              src={photo.validation.previewUrl}
+                              alt={`Foto ${idx + 1}`}
+                              className="h-full w-full object-contain"
+                            />
+
+                            {/* Cover or index badge */}
+                            {isCover ? (
+                              <span className="absolute bottom-1 left-1 rounded bg-blue-600 px-1.5 py-0.5 text-[9px] font-bold text-white shadow">
+                                Portada
+                              </span>
+                            ) : (
+                              photo.validation.valid && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleSetCoverPhoto(photo.id);
+                                  }}
+                                  title="Establecer como foto principal"
+                                  className="absolute bottom-1 left-1 flex h-5 w-5 items-center justify-center rounded bg-zinc-950/80 text-zinc-300 hover:bg-blue-600 hover:text-white transition"
+                                >
+                                  <Star className="h-3 w-3" />
+                                </button>
+                              )
+                            )}
+
+                            {/* Pass / Fail indicator */}
+                            <span className="absolute top-1 left-1">
+                              {photo.validation.valid ? (
+                                <CheckCircle2 className="h-4 w-4 rounded-full bg-zinc-950/80 text-emerald-400" />
+                              ) : (
+                                <XCircle className="h-4 w-4 rounded-full bg-zinc-950/80 text-red-400" />
+                              )}
+                            </span>
+
+                            {/* Remove photo button */}
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleRemovePendingPhoto(photo.id);
+                              }}
+                              aria-label={`Quitar foto ${idx + 1}`}
+                              className="absolute top-1 right-1 flex h-5 w-5 items-center justify-center rounded-full bg-zinc-950/85 text-zinc-200 hover:bg-red-600 hover:text-white transition"
+                            >
+                              <X className="h-3 w-3" />
+                            </button>
                           </div>
-                        </div>
-                      ))}
+                        );
+                      })}
+
+                      {pubPhotos.length < MAX_STORE_PHOTOS && (
+                        <button
+                          type="button"
+                          disabled={validatingPhoto}
+                          onClick={() => photoInputRef.current?.click()}
+                          className="flex aspect-square flex-col items-center justify-center gap-1 rounded-xl border border-dashed border-zinc-700 bg-[#141418] text-zinc-400 hover:border-blue-500/70 hover:text-blue-300 transition disabled:opacity-45"
+                        >
+                          <Plus className="h-5 w-5" />
+                          <span className="text-[10px] font-medium">Agregar</span>
+                        </button>
+                      )}
                     </div>
+
+                    {/* Detailed validation checklist for the selected thumbnail */}
+                    {inspectedPhoto && (
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-12 rounded-xl border border-zinc-800/80 bg-[#121216] p-3">
+                        <div className="sm:col-span-4 aspect-square overflow-hidden rounded-lg border border-zinc-800 bg-white p-2 flex items-center justify-center">
+                          <img
+                            src={inspectedPhoto.validation.previewUrl}
+                            alt="Vista previa seleccionada"
+                            className="h-full w-full object-contain"
+                          />
+                        </div>
+                        <div className="sm:col-span-8 space-y-1.5">
+                          <div className="flex items-center justify-between gap-2 pb-0.5">
+                            <p className="text-[11px] font-semibold text-zinc-300">
+                              Verificación de foto{' '}
+                              {pubPhotos.findIndex((p) => p.id === inspectedPhoto.id) + 1} de{' '}
+                              {pubPhotos.length}
+                            </p>
+                            {pubPhotos.findIndex((p) => p.id === inspectedPhoto.id) > 0 &&
+                              inspectedPhoto.validation.valid && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleSetCoverPhoto(inspectedPhoto.id)}
+                                  className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-400 hover:text-blue-300"
+                                >
+                                  <Star className="h-3 w-3" />
+                                  <span>Usar como portada</span>
+                                </button>
+                              )}
+                          </div>
+                          {inspectedPhoto.validation.checks.map((chk) => (
+                            <div
+                              key={chk.id}
+                              className={`flex items-start gap-2 rounded-lg border px-2.5 py-1.5 text-xs ${
+                                chk.passed
+                                  ? 'border-emerald-500/30 bg-emerald-950/20 text-emerald-200'
+                                  : 'border-red-500/40 bg-red-950/25 text-red-200'
+                              }`}
+                            >
+                              {chk.passed ? (
+                                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" />
+                              ) : (
+                                <XCircle className="w-3.5 h-3.5 text-red-400 shrink-0 mt-0.5" />
+                              )}
+                              <div>
+                                <p className="font-medium leading-tight">{chk.label}</p>
+                                <p className="text-[11px] opacity-80">{chk.detail}</p>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 ) : (
                   <div className="rounded-lg border border-dashed border-zinc-800 px-4 py-5 text-center text-xs text-zinc-500">
-                    Requisitos exigidos: fondo blanco limpio (mín. 72% en bordes), buena iluminación, producto centrado, mínimo 500×500 px (JPG, PNG o WebP).
+                    Puedes seleccionar varias fotos a la vez (máximo {MAX_STORE_PHOTOS}). Requisitos: fondo blanco limpio (mín. 72% en bordes), buena iluminación, producto centrado y mínimo 500×500 px (JPG, PNG o WebP).
                   </div>
                 )}
               </div>
@@ -1540,7 +1926,12 @@ export const StoreView: React.FC = () => {
                 </button>
                 <button
                   type="submit"
-                  disabled={publishing || !photoValidation?.valid}
+                  disabled={
+                    publishing ||
+                    validatingPhoto ||
+                    validPubPhotos.length === 0 ||
+                    invalidPubPhotosCount > 0
+                  }
                   className="h-10 rounded-lg bg-blue-600 px-5 text-xs font-semibold text-white hover:bg-blue-500 transition disabled:opacity-45"
                 >
                   {publishing ? 'Publicando...' : 'Publicar en Tienda'}

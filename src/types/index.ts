@@ -324,6 +324,8 @@ export interface StoreItem {
   sellerContact: string;
   photoUrl?: string;
   photoStorageId?: string;
+  photoUrls?: string[];
+  photoStorageIds?: string[];
   /** White-background compliance score verified during upload (0-100) */
   whiteBgScore: number;
   status: 'available' | 'sold';

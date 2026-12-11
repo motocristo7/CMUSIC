@@ -206,8 +206,15 @@ export interface AppContextValue {
   addStoreItem: (
     payload: Omit<
       StoreItem,
-      'id' | 'sellerId' | 'sellerName' | 'sellerRole' | 'status' | 'createdAt' | 'photoStorageId'
-    > & { photoFile?: File }
+      | 'id'
+      | 'sellerId'
+      | 'sellerName'
+      | 'sellerRole'
+      | 'status'
+      | 'createdAt'
+      | 'photoStorageId'
+      | 'photoStorageIds'
+    > & { photoFile?: File; photoFiles?: File[] }
   ) => Promise<{ ok: boolean; error?: string; item?: StoreItem }>;
   deleteStoreItem: (itemId: string) => Promise<void>;
   completeStorePurchase: (
@@ -1136,8 +1143,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     async (
       payload: Omit<
         StoreItem,
-        'id' | 'sellerId' | 'sellerName' | 'sellerRole' | 'status' | 'createdAt' | 'photoStorageId'
-      > & { photoFile?: File }
+        | 'id'
+        | 'sellerId'
+        | 'sellerName'
+        | 'sellerRole'
+        | 'status'
+        | 'createdAt'
+        | 'photoStorageId'
+        | 'photoStorageIds'
+      > & { photoFile?: File; photoFiles?: File[] }
     ): Promise<{ ok: boolean; error?: string; item?: StoreItem }> => {
       if (!currentUser) {
         return { ok: false, error: 'Debes iniciar sesión para publicar artículos.' };
@@ -1158,13 +1172,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         };
       }
 
-      let photoStorageId: string | undefined;
-      if (payload.photoFile) {
-        photoStorageId = `store-photo-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-        await saveFileBlob(photoStorageId, payload.photoFile);
+      const filesToSave: File[] =
+        payload.photoFiles && payload.photoFiles.length > 0
+          ? payload.photoFiles
+          : payload.photoFile
+            ? [payload.photoFile]
+            : [];
+
+      const photoStorageIds: string[] = [];
+      for (let i = 0; i < filesToSave.length; i++) {
+        const storageId = `store-photo-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 7)}`;
+        await saveFileBlob(storageId, filesToSave[i]);
+        photoStorageIds.push(storageId);
       }
 
-      const { photoFile: _unused, ...rest } = payload;
+      const photoStorageId = photoStorageIds[0];
+
+      const { photoFile: _unusedSingle, photoFiles: _unusedMulti, ...rest } = payload;
       const created: StoreItem = {
         ...rest,
         id: `item-${Date.now()}`,
@@ -1173,6 +1197,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           currentUser.role === 'director' ? `${currentUser.name} (Admin)` : currentUser.name,
         sellerRole: currentUser.role,
         photoStorageId,
+        photoStorageIds: photoStorageIds.length > 0 ? photoStorageIds : undefined,
         status: 'available',
         createdAt: new Date().toISOString().slice(0, 10),
       };
@@ -1184,14 +1209,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const deleteStoreItem = useCallback(async (itemId: string) => {
-    let storageId: string | undefined;
+    const idsToDelete = new Set<string>();
     setStoreItems((prev) => {
       const target = prev.find((i) => i.id === itemId);
-      storageId = target?.photoStorageId;
+      if (target?.photoStorageId) idsToDelete.add(target.photoStorageId);
+      target?.photoStorageIds?.forEach((id) => idsToDelete.add(id));
       return prev.filter((i) => i.id !== itemId);
     });
-    if (storageId) {
-      await deleteFileBlob(storageId).catch(() => {});
+    for (const id of idsToDelete) {
+      await deleteFileBlob(id).catch(() => {});
     }
   }, []);
 
