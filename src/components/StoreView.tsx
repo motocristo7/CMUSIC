@@ -10,11 +10,12 @@ import {
   Images,
   Lock,
   LogIn,
+  MessageSquare,
   Music2,
-  Phone,
   Plus,
   RefreshCw,
   Search,
+  Send,
   ShieldAlert,
   ShieldCheck,
   ShoppingBag,
@@ -45,6 +46,10 @@ import {
   StorePhotoValidationResult,
   validateStorePhoto,
 } from '../utils/photoValidation';
+import {
+  generateSecurityAssistantReply,
+  inspectStoreTextSecurity,
+} from '../utils/storeSecurity';
 
 const MAX_STORE_PHOTOS = 6;
 
@@ -312,9 +317,11 @@ export const StoreView: React.FC = () => {
     refreshBcvRate,
     setManualBcvRate,
     storeItems,
+    storeMessages,
     commissions,
     addStoreItem,
     deleteStoreItem,
+    addStoreMessage,
     completeStorePurchase,
     reportCommissionPayment,
     confirmCommissionPaid,
@@ -343,6 +350,23 @@ export const StoreView: React.FC = () => {
   const [selectedItem, setSelectedItem] = useState<StoreItem | null>(null);
   const [purchaseToast, setPurchaseToast] = useState<string | null>(null);
 
+  // In-platform Moderated Product Q&A state
+  const [itemQuestionInput, setItemQuestionInput] = useState('');
+  const [itemQuestionAlert, setItemQuestionAlert] = useState<string | null>(null);
+
+  // Store Security Assistant Modal state
+  const [showSecurityAssistant, setShowSecurityAssistant] = useState(false);
+  const [assistantInput, setAssistantInput] = useState('');
+  const [assistantLog, setAssistantLog] = useState<
+    Array<{ id: string; role: 'assistant' | 'user'; text: string; blocked?: boolean }>
+  >([
+    {
+      id: 'sec-welcome',
+      role: 'assistant',
+      text: 'Hola, soy el Asistente de Seguridad de Tienda CMUSIC. Mi prioridad absoluta es proteger la plataforma y a sus músicos. Está estrictamente prohibido compartir números de teléfono, correos, redes sociales o enlaces externos. Recuerda: la garantía de compra solo es válida pagando a través del sistema oficial de la plataforma.',
+    },
+  ]);
+
   // Commission payment report modal
   const [reportingCommission, setReportingCommission] = useState<CommissionRecord | null>(null);
   const [payMethod, setPayMethod] =
@@ -354,7 +378,6 @@ export const StoreView: React.FC = () => {
   const [pubCategory, setPubCategory] = useState<StoreCategory>('Instrumentos');
   const [pubCondition, setPubCondition] = useState<StoreItemCondition>('Usado — Como nuevo');
   const [pubPriceUsd, setPubPriceUsd] = useState('');
-  const [pubContact, setPubContact] = useState('');
   const [pubDescription, setPubDescription] = useState('');
   const [pubPhotos, setPubPhotos] = useState<PendingStorePhoto[]>([]);
   const [inspectedPhotoId, setInspectedPhotoId] = useState<string | null>(null);
@@ -506,12 +529,66 @@ export const StoreView: React.FC = () => {
     setPubCategory('Instrumentos');
     setPubCondition('Usado — Como nuevo');
     setPubPriceUsd('');
-    setPubContact(currentUser?.phone || currentUser?.email || '');
     setPubDescription('');
     pubPhotos.forEach((p) => URL.revokeObjectURL(p.validation.previewUrl));
     setPubPhotos([]);
     setInspectedPhotoId(null);
     setPubError(null);
+  };
+
+  const listingSecurityCheck = useMemo(
+    () => inspectStoreTextSecurity(`${pubTitle}\n${pubDescription}`),
+    [pubTitle, pubDescription]
+  );
+
+  const selectedItemMessages = useMemo(
+    () => (selectedItem ? storeMessages.filter((m) => m.itemId === selectedItem.id) : []),
+    [storeMessages, selectedItem]
+  );
+
+  useEffect(() => {
+    setItemQuestionInput('');
+    setItemQuestionAlert(null);
+  }, [selectedItem?.id]);
+
+  const handleSendItemQuestion = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedItem || !itemQuestionInput.trim()) return;
+    setItemQuestionAlert(null);
+
+    if (!currentUser) {
+      openAuthModal(
+        'register',
+        'Regístrate o inicia sesión para hacer preguntas seguras dentro de Tienda CMUSIC.',
+        'store'
+      );
+      return;
+    }
+
+    const res = addStoreMessage(selectedItem.id, itemQuestionInput);
+    if (!res.ok) {
+      const combinedAlert = [res.warning, res.paymentGuidance].filter(Boolean).join(' ');
+      setItemQuestionAlert(combinedAlert || 'Mensaje bloqueado por seguridad.');
+      return;
+    }
+    setItemQuestionInput('');
+  };
+
+  const handleAskSecurityAssistant = (promptText: string) => {
+    const trimmed = promptText.trim();
+    if (!trimmed) return;
+    const response = generateSecurityAssistantReply(trimmed);
+    setAssistantLog((prev) => [
+      ...prev,
+      { id: `u-${Date.now()}`, role: 'user', text: trimmed },
+      {
+        id: `a-${Date.now() + 1}`,
+        role: 'assistant',
+        text: response.reply,
+        blocked: response.blocked,
+      },
+    ]);
+    setAssistantInput('');
   };
 
   const validPubPhotos = useMemo(
@@ -531,6 +608,13 @@ export const StoreView: React.FC = () => {
     const priceNum = Number(pubPriceUsd);
     if (!pubTitle.trim()) {
       setPubError('Ingresa el título del artículo.');
+      return;
+    }
+    if (!listingSecurityCheck.allowed) {
+      setPubError(
+        listingSecurityCheck.warningMessage ||
+          'Prohibido incluir teléfonos, correos, redes sociales o enlaces externos.'
+      );
       return;
     }
     if (!Number.isFinite(priceNum) || priceNum < 1) {
@@ -563,7 +647,7 @@ export const StoreView: React.FC = () => {
         priceUsd: Number(priceNum.toFixed(2)),
         condition: pubCondition,
         category: pubCategory,
-        sellerContact: pubContact.trim() || currentUser?.email || 'Contacto en CMUSIC',
+        sellerContact: 'Protegido dentro de Tienda CMUSIC',
         whiteBgScore: avgWhiteBgScore,
         photoFiles: validPubPhotos.map((p) => p.file),
       });
@@ -660,6 +744,15 @@ export const StoreView: React.FC = () => {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setShowSecurityAssistant(true)}
+            className="flex h-10 items-center gap-2 rounded-xl border border-emerald-500/40 bg-emerald-950/35 px-3.5 text-xs font-semibold text-emerald-200 hover:bg-emerald-900/40 transition whitespace-nowrap"
+          >
+            <ShieldCheck className="w-4 h-4 text-emerald-400" />
+            <span>Asistente de Seguridad</span>
+          </button>
+
           {mySellerState?.isBlocked ? (
             <button
               type="button"
@@ -1123,28 +1216,39 @@ export const StoreView: React.FC = () => {
             </div>
           )}
 
-          {/* Clean Store Standards & 5% Commission Policy Footer Card */}
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+          {/* Clean Store Standards, Security & 5% Commission Policy Footer Cards */}
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+            <div className="rounded-2xl border border-zinc-800/80 bg-[#131316] p-5 space-y-2">
+              <div className="flex items-center gap-2 text-white">
+                <ShieldCheck className="w-4 h-4 text-emerald-400" />
+                <h3 className="text-sm font-semibold">Seguridad y Garantía Oficial</h3>
+              </div>
+              <p className="text-xs leading-relaxed text-zinc-400">
+                Está <strong className="text-zinc-200">estrictamente prohibido</strong> compartir números de teléfono, correos, redes sociales o enlaces externos. La{' '}
+                <strong className="text-zinc-200">garantía de compra solo es válida pagando a través del sistema oficial de la plataforma</strong>.
+              </p>
+            </div>
+
             <div className="rounded-2xl border border-zinc-800/80 bg-[#131316] p-5 space-y-2">
               <div className="flex items-center gap-2 text-white">
                 <Camera className="w-4 h-4 text-blue-400" />
-                <h3 className="text-sm font-semibold">Estándar de fotografías en la tienda</h3>
+                <h3 className="text-sm font-semibold">Estándar de fotografías</h3>
               </div>
               <p className="text-xs leading-relaxed text-zinc-400">
-                Para mantener un catálogo limpio y ordenado, toda publicación exige fotografía con{' '}
-                <strong className="text-zinc-200">fondo blanco verificado automáticamente</strong>, buena iluminación, producto centrado y resolución mínima de 500×500 px.
+                Para mantener un catálogo limpio y ordenado, puedes subir hasta 6 fotos por artículo con{' '}
+                <strong className="text-zinc-200">fondo blanco verificado automáticamente</strong>, buena iluminación y resolución mínima de 500×500 px.
               </p>
             </div>
 
             <div className="rounded-2xl border border-zinc-800/80 bg-[#131316] p-5 space-y-2">
               <div className="flex items-center gap-2 text-white">
                 <Clock className="w-4 h-4 text-amber-400" />
-                <h3 className="text-sm font-semibold">Regla de comisión del 5% y plazo de 24 horas</h3>
+                <h3 className="text-sm font-semibold">Comisión del 5% y plazo 24h</h3>
               </div>
               <p className="text-xs leading-relaxed text-zinc-400">
-                Publicar es gratis. Una vez concretada la venta de un usuario, se genera una comisión del{' '}
-                <strong className="text-zinc-200">5%</strong> calculada en USD y Bolívares a tasa BCV, con un{' '}
-                <strong className="text-zinc-200">plazo máximo de 24 horas</strong> para cancelarla; pasado ese plazo, la opción de vender se bloquea hasta confirmar el pago.
+                Publicar es gratis. Al concretar una venta se genera una comisión del{' '}
+                <strong className="text-zinc-200">5%</strong> en USD y Bolívares BCV con{' '}
+                <strong className="text-zinc-200">plazo de 24 horas</strong>; si vence, las ventas se bloquean hasta confirmar el pago.
               </p>
             </div>
           </div>
@@ -1527,22 +1631,96 @@ export const StoreView: React.FC = () => {
                     {selectedItem.description}
                   </p>
 
-                  <div className="rounded-xl border border-zinc-800/80 bg-[#121216] p-3 space-y-1 text-xs">
-                    <p className="text-zinc-400">
-                      Vendedor: <strong className="text-white">{selectedItem.sellerName}</strong>
+                  <div className="rounded-xl border border-emerald-500/30 bg-emerald-950/20 p-3 space-y-1.5 text-xs">
+                    <p className="text-zinc-300">
+                      Vendedor verificado:{' '}
+                      <strong className="text-white">{selectedItem.sellerName}</strong>
                     </p>
-                    <p className="flex items-center gap-1.5 text-zinc-400">
-                      <Phone className="w-3.5 h-3.5 text-blue-400" />
-                      <span>Contacto directo:</span>
-                      <span className="font-mono text-zinc-200">{selectedItem.sellerContact}</span>
+                    <p className="flex items-start gap-1.5 text-emerald-200">
+                      <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                      <span>
+                        <strong>Garantía de compra oficial:</strong> Solo es válida pagando a través del sistema oficial de Tienda CMUSIC. Está prohibido compartir teléfonos, correos, redes sociales o enlaces externos.
+                      </span>
                     </p>
                     {selectedItem.sellerRole !== 'director' && (
-                      <p className="pt-1 text-[11px] text-amber-300/90">
-                        Al concretar la compra, el vendedor tendrá 24 horas para cancelar la comisión del 5% (
+                      <p className="pt-0.5 text-[11px] text-amber-300/90">
+                        Comisión oficial de plataforma al concretar venta: 5% (
                         {formatUsd(selectedItem.priceUsd * 0.05)} /{' '}
-                        {formatVes(selectedItem.priceUsd * 0.05, bcvRate.rate)}).
+                        {formatVes(selectedItem.priceUsd * 0.05, bcvRate.rate)}) · plazo 24h.
                       </p>
                     )}
+                  </div>
+
+                  {/* Moderated In-Platform Q&A Protected by Security Assistant */}
+                  <div className="rounded-xl border border-zinc-800/90 bg-[#09090b] p-3 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="flex items-center gap-1.5 text-xs font-semibold text-white">
+                        <MessageSquare className="w-3.5 h-3.5 text-blue-400" />
+                        <span>Preguntas protegidas dentro de la plataforma</span>
+                      </p>
+                      <span className="text-[10px] font-medium text-emerald-400">
+                        Moderado 24/7
+                      </span>
+                    </div>
+
+                    {selectedItemMessages.length > 0 ? (
+                      <div className="max-h-36 overflow-y-auto space-y-2 pr-1">
+                        {selectedItemMessages.map((msg) => {
+                          const isSec = msg.senderRole === 'security_assistant';
+                          return (
+                            <div
+                              key={msg.id}
+                              className={`rounded-lg border px-2.5 py-2 text-[11px] leading-relaxed ${
+                                isSec
+                                  ? 'border-emerald-500/35 bg-emerald-950/30 text-emerald-200'
+                                  : 'border-zinc-800 bg-[#141418] text-zinc-200'
+                              }`}
+                            >
+                              <p
+                                className={`font-semibold mb-0.5 ${
+                                  isSec ? 'text-emerald-400' : 'text-blue-300'
+                                }`}
+                              >
+                                {msg.senderName}
+                              </p>
+                              <p>{msg.text}</p>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <p className="text-[11px] text-zinc-500">
+                        Haz una pregunta sobre el instrumento. El Asistente de Seguridad bloquea datos de contacto y enlaces externos.
+                      </p>
+                    )}
+
+                    {itemQuestionAlert && (
+                      <div className="flex items-start gap-2 rounded-lg border border-red-500/45 bg-red-950/35 px-2.5 py-2 text-[11px] text-red-200">
+                        <ShieldAlert className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                        <span>{itemQuestionAlert}</span>
+                      </div>
+                    )}
+
+                    <form onSubmit={handleSendItemQuestion} className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        value={itemQuestionInput}
+                        onChange={(e) => {
+                          setItemQuestionInput(e.target.value);
+                          if (itemQuestionAlert) setItemQuestionAlert(null);
+                        }}
+                        placeholder="Pregunta sobre estado, accesorios o envío..."
+                        className="h-9 flex-1 rounded-lg border border-zinc-800 bg-[#141418] px-3 text-xs text-white placeholder:text-zinc-500 focus:border-blue-500 focus:outline-none"
+                      />
+                      <button
+                        type="submit"
+                        disabled={!itemQuestionInput.trim()}
+                        className="flex h-9 items-center gap-1 rounded-lg bg-blue-600 px-3 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-40"
+                        aria-label="Enviar pregunta"
+                      >
+                        <Send className="w-3.5 h-3.5" />
+                      </button>
+                    </form>
                   </div>
                 </div>
 
@@ -1559,7 +1737,7 @@ export const StoreView: React.FC = () => {
                           setSelectedItem(null);
                           openAuthModal(
                             'register',
-                            'Regístrate o inicia sesión para concretar la compra en Tienda CMUSIC.',
+                            'Regístrate o inicia sesión para pagar a través del sistema oficial de Tienda CMUSIC con garantía de compra.',
                             'store'
                           );
                           return;
@@ -1568,8 +1746,12 @@ export const StoreView: React.FC = () => {
                       }}
                       className="flex h-11 flex-1 items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 text-sm font-semibold text-white hover:bg-emerald-500 transition"
                     >
-                      <ShoppingCart className="w-4 h-4" />
-                      <span>{currentUser ? 'Concretar compra' : 'Registrarme para comprar'}</span>
+                      <ShieldCheck className="w-4 h-4" />
+                      <span>
+                        {currentUser
+                          ? 'Pagar con Garantía Oficial CMUSIC'
+                          : 'Registrarme y pagar por sistema oficial'}
+                      </span>
                     </button>
                   )}
                 </div>
@@ -1855,20 +2037,21 @@ export const StoreView: React.FC = () => {
                   />
                 </div>
 
-                <div>
-                  <label className="block text-xs font-medium text-zinc-300 mb-1.5">
-                    Teléfono / WhatsApp de contacto
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={pubContact}
-                    onChange={(e) => setPubContact(e.target.value)}
-                    placeholder="Ej. +58 412-555-0199"
-                    className="h-10 w-full rounded-lg border border-zinc-800 bg-[#09090b] px-3 font-mono text-xs text-white focus:border-blue-500 focus:outline-none"
-                  />
+                <div className="rounded-xl border border-emerald-500/30 bg-emerald-950/20 px-3.5 py-2.5 flex items-start gap-2">
+                  <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                  <p className="text-[11px] leading-relaxed text-emerald-200">
+                    <strong>Comunicación protegida:</strong> Por seguridad, está prohibido incluir teléfonos, correos, redes sociales o enlaces externos. Todas las preguntas y pagos se gestionan dentro de CMUSIC.
+                  </p>
                 </div>
               </div>
+
+              {/* Live Security Warning if prohibited contact info is typed */}
+              {!listingSecurityCheck.allowed && listingSecurityCheck.warningMessage && (
+                <div className="flex items-start gap-2 rounded-xl border border-red-500/50 bg-red-950/35 px-3.5 py-2.5 text-xs text-red-200">
+                  <ShieldAlert className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                  <span>{listingSecurityCheck.warningMessage}</span>
+                </div>
+              )}
 
               {/* Live BCV & 5% Commission Calculator Preview */}
               {previewPriceUsd > 0 && (
@@ -1930,7 +2113,8 @@ export const StoreView: React.FC = () => {
                     publishing ||
                     validatingPhoto ||
                     validPubPhotos.length === 0 ||
-                    invalidPubPhotosCount > 0
+                    invalidPubPhotosCount > 0 ||
+                    !listingSecurityCheck.allowed
                   }
                   className="h-10 rounded-lg bg-blue-600 px-5 text-xs font-semibold text-white hover:bg-blue-500 transition disabled:opacity-45"
                 >
@@ -2021,6 +2205,124 @@ export const StoreView: React.FC = () => {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* STORE SECURITY ASSISTANT MODAL */}
+      {showSecurityAssistant && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-lg rounded-2xl border border-emerald-500/35 bg-[#18181b] shadow-2xl overflow-hidden flex flex-col max-h-[88vh]">
+            <div className="flex items-center justify-between border-b border-zinc-800 bg-[#121216] px-5 py-4">
+              <div className="flex items-center gap-2.5">
+                <div className="flex h-9 w-9 items-center justify-center rounded-xl border border-emerald-500/40 bg-emerald-500/15 text-emerald-400">
+                  <ShieldCheck className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-semibold text-white">
+                    Asistente de Seguridad CMUSIC
+                  </h3>
+                  <p className="text-[11px] text-emerald-300/90">
+                    Protección de plataforma y garantía oficial de compra
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowSecurityAssistant(false)}
+                className="flex h-8 w-8 items-center justify-center rounded-lg border border-zinc-800 text-zinc-400 hover:text-white"
+                aria-label="Cerrar asistente de seguridad"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="border-b border-zinc-800/80 bg-emerald-950/20 px-5 py-2.5 text-[11px] text-emerald-200 flex items-center gap-2">
+              <ShieldAlert className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+              <span>
+                Prohibido compartir teléfonos, correos, redes sociales o enlaces externos. La garantía solo aplica pagando en CMUSIC.
+              </span>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-5 space-y-3 bg-[#09090b]">
+              {assistantLog.map((msg) => (
+                <div
+                  key={msg.id}
+                  className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}
+                >
+                  <div
+                    className={`max-w-[88%] rounded-2xl px-3.5 py-2.5 text-xs leading-relaxed ${
+                      msg.role === 'user'
+                        ? 'bg-blue-600 text-white rounded-br-sm'
+                        : msg.blocked
+                        ? 'border border-red-500/45 bg-red-950/35 text-red-100 rounded-bl-sm'
+                        : 'border border-emerald-500/30 bg-[#18181b] text-zinc-200 rounded-bl-sm'
+                    }`}
+                  >
+                    {msg.role === 'assistant' && (
+                      <div className="mb-1 flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider">
+                        {msg.blocked ? (
+                          <>
+                            <ShieldAlert className="w-3 h-3 text-red-400" />
+                            <span className="text-red-300">Alerta de Seguridad</span>
+                          </>
+                        ) : (
+                          <>
+                            <ShieldCheck className="w-3 h-3 text-emerald-400" />
+                            <span className="text-emerald-400">Asistente de Seguridad</span>
+                          </>
+                        )}
+                      </div>
+                    )}
+                    <p className="whitespace-pre-line">{msg.text}</p>
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            <div className="border-t border-zinc-800 bg-[#121216] px-4 pt-3 pb-4 space-y-3">
+              <div className="flex flex-wrap gap-1.5">
+                {[
+                  '¿Cómo puedo pagar?',
+                  '¿Puedo pagar por fuera?',
+                  '¿Qué cubre la garantía?',
+                  '¿Puedo compartir mi teléfono?',
+                ].map((quickPrompt) => (
+                  <button
+                    key={quickPrompt}
+                    type="button"
+                    onClick={() => handleAskSecurityAssistant(quickPrompt)}
+                    className="rounded-lg border border-zinc-800 bg-[#18181b] px-2.5 py-1 text-[11px] text-zinc-300 hover:border-emerald-500/50 hover:text-white transition"
+                  >
+                    {quickPrompt}
+                  </button>
+                ))}
+              </div>
+
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  handleAskSecurityAssistant(assistantInput);
+                }}
+                className="flex items-center gap-2"
+              >
+                <input
+                  type="text"
+                  value={assistantInput}
+                  onChange={(e) => setAssistantInput(e.target.value)}
+                  placeholder="Consulta sobre pagos seguros, garantía o normas..."
+                  className="h-10 flex-1 rounded-lg border border-zinc-800 bg-[#09090b] px-3 text-xs text-white placeholder:text-zinc-500 focus:border-emerald-500 focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  disabled={!assistantInput.trim()}
+                  className="inline-flex h-10 items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 text-xs font-semibold text-white hover:bg-emerald-500 transition disabled:opacity-40"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  <span>Enviar</span>
+                </button>
+              </form>
+            </div>
           </div>
         </div>
       )}

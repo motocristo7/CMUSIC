@@ -335,6 +335,16 @@ export interface StoreItem {
   buyerName?: string;
 }
 
+export interface StoreMessage {
+  id: string;
+  itemId: string;
+  senderId: string;
+  senderName: string;
+  senderRole: UserRole | 'security_assistant';
+  text: string;
+  createdAt: string;
+}
+
 export type CommissionStatus = 'pending' | 'reported' | 'paid';
 
 export interface CommissionRecord {

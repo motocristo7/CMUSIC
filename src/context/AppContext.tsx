@@ -32,6 +32,7 @@ import {
   SongAttachment,
   SongAudioTrack,
   StoreItem,
+  StoreMessage,
   TimeSignature,
   User,
   UserRole,
@@ -39,6 +40,7 @@ import {
 } from '../types';
 import { deleteFileBlob, getFileBlob, saveFileBlob } from '../utils/fileStorage';
 import { getSellerCommissionState } from '../utils/photoValidation';
+import { inspectStoreTextSecurity } from '../utils/storeSecurity';
 
 const STORAGE_KEYS = {
   users: 'wf_users_v2',
@@ -50,6 +52,7 @@ const STORAGE_KEYS = {
   equipment: 'wf_equipment_v2',
   donations: 'wf_donations_v2',
   storeItems: 'cm_store_items_v1',
+  storeMessages: 'cm_store_messages_v1',
   commissions: 'cm_commissions_v1',
   bcvRate: 'cm_bcv_rate_v1',
 };
@@ -202,6 +205,7 @@ export interface AppContextValue {
   refreshBcvRate: (force?: boolean) => Promise<void>;
   setManualBcvRate: (rate: number) => void;
   storeItems: StoreItem[];
+  storeMessages: StoreMessage[];
   commissions: CommissionRecord[];
   addStoreItem: (
     payload: Omit<
@@ -217,6 +221,10 @@ export interface AppContextValue {
     > & { photoFile?: File; photoFiles?: File[] }
   ) => Promise<{ ok: boolean; error?: string; item?: StoreItem }>;
   deleteStoreItem: (itemId: string) => Promise<void>;
+  addStoreMessage: (
+    itemId: string,
+    text: string
+  ) => { ok: boolean; blocked?: boolean; warning?: string; paymentGuidance?: string };
   completeStorePurchase: (
     itemId: string,
     buyerNameOverride?: string
@@ -348,6 +356,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const stored = loadFromStorage<StoreItem[]>(STORAGE_KEYS.storeItems, SEED_STORE_ITEMS);
     return stored.filter((item) => !LEGACY_DEMO_STORE_ITEM_IDS.includes(item.id));
   });
+  const [storeMessages, setStoreMessages] = useState<StoreMessage[]>(() =>
+    loadFromStorage<StoreMessage[]>(STORAGE_KEYS.storeMessages, [])
+  );
   const [commissions, setCommissions] = useState<CommissionRecord[]>(() => {
     const stored = loadFromStorage<CommissionRecord[]>(
       STORAGE_KEYS.commissions,
@@ -452,6 +463,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   useEffect(() => {
     safeSetStorageItem(STORAGE_KEYS.storeItems, JSON.stringify(storeItems));
   }, [storeItems]);
+
+  useEffect(() => {
+    safeSetStorageItem(STORAGE_KEYS.storeMessages, JSON.stringify(storeMessages));
+  }, [storeMessages]);
 
   useEffect(() => {
     safeSetStorageItem(STORAGE_KEYS.commissions, JSON.stringify(commissions));
@@ -1172,6 +1187,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         };
       }
 
+      const contentSecurity = inspectStoreTextSecurity(`${payload.title}\n${payload.description}`);
+      if (!contentSecurity.allowed) {
+        return {
+          ok: false,
+          error:
+            contentSecurity.warningMessage ||
+            'Está estrictamente prohibido publicar números de teléfono, correos, redes sociales o enlaces externos.',
+        };
+      }
+
       const filesToSave: File[] =
         payload.photoFiles && payload.photoFiles.length > 0
           ? payload.photoFiles
@@ -1216,10 +1241,70 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       target?.photoStorageIds?.forEach((id) => idsToDelete.add(id));
       return prev.filter((i) => i.id !== itemId);
     });
+    setStoreMessages((prev) => prev.filter((m) => m.itemId !== itemId));
     for (const id of idsToDelete) {
       await deleteFileBlob(id).catch(() => {});
     }
   }, []);
+
+  const addStoreMessage = useCallback(
+    (
+      itemId: string,
+      rawText: string
+    ): { ok: boolean; blocked?: boolean; warning?: string; paymentGuidance?: string } => {
+      if (!currentUser) {
+        return {
+          ok: false,
+          warning: 'Debes iniciar sesión para enviar preguntas dentro de la plataforma.',
+        };
+      }
+      const trimmed = rawText.trim();
+      if (!trimmed) return { ok: false };
+
+      const check = inspectStoreTextSecurity(trimmed);
+      if (!check.allowed) {
+        return {
+          ok: false,
+          blocked: true,
+          warning: check.warningMessage ?? 'Mensaje bloqueado por políticas de seguridad.',
+          paymentGuidance: check.paymentGuidance ?? undefined,
+        };
+      }
+
+      const nowIso = new Date().toISOString();
+      const userMsg: StoreMessage = {
+        id: `smsg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        itemId,
+        senderId: currentUser.id,
+        senderName:
+          currentUser.role === 'director' ? `${currentUser.name} (Admin)` : currentUser.name,
+        senderRole: currentUser.role,
+        text: trimmed,
+        createdAt: nowIso,
+      };
+
+      const nextMessages: StoreMessage[] = [userMsg];
+
+      if (check.isPaymentQuery && check.paymentGuidance) {
+        nextMessages.push({
+          id: `smsg-sec-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          itemId,
+          senderId: 'cmusic-security-assistant',
+          senderName: 'Asistente de Seguridad CMUSIC',
+          senderRole: 'security_assistant',
+          text: check.paymentGuidance,
+          createdAt: nowIso,
+        });
+      }
+
+      setStoreMessages((prev) => [...prev, ...nextMessages]);
+      return {
+        ok: true,
+        paymentGuidance: check.paymentGuidance ?? undefined,
+      };
+    },
+    [currentUser]
+  );
 
   const completeStorePurchase = useCallback(
     (
@@ -1592,9 +1677,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     refreshBcvRate,
     setManualBcvRate,
     storeItems,
+    storeMessages,
     commissions,
     addStoreItem,
     deleteStoreItem,
+    addStoreMessage,
     completeStorePurchase,
     reportCommissionPayment,
     confirmCommissionPaid,
